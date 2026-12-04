@@ -1800,3 +1800,31 @@ fn custom_types_in_maps_and_in_other_fields_share_one_summary_line() {
         .collect();
     assert_eq!(custom, [&(crate::table_plan::CUSTOM_TYPE_REASON, 2)]);
 }
+
+#[test]
+fn extern_brands_fall_back_to_unrolled_codec() {
+    for path in [".t.Plain.a", ".t.Plain.s"] {
+        let config = CodeGenConfig {
+            extern_field_paths: vec![ExternFieldPath::new(path, "crate::Brand")],
+            ..table_config(CodecStrategy::Table)
+        };
+        let (code, warnings) = run(&config).unwrap();
+        assert!(!tables(&code).contains(&"Plain".to_string()));
+        assert!(tables(&code).contains(&"Leaf".to_string()));
+        assert!(table_warnings(&warnings)
+            .iter()
+            .any(|w| w.to_string().contains(".t.Plain")));
+    }
+}
+
+#[test]
+fn exact_table_rule_for_extern_brand_is_rejected() {
+    let config = CodeGenConfig {
+        extern_field_paths: vec![ExternFieldPath::new(".t.Plain.a", "crate::Brand")],
+        codec_strategy_in: vec![(".t.Plain".to_string(), CodecStrategy::Table)],
+        ..Default::default()
+    };
+    let err = run(&config).unwrap_err().to_string();
+    assert!(err.contains("extern_field_paths"), "{err}");
+    assert!(err.contains("unrolled"), "{err}");
+}

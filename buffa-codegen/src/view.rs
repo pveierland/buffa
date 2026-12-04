@@ -214,6 +214,7 @@ pub(crate) fn generate_view_with_nesting(
     let view_encode_methods = crate::impl_message::build_view_encode_methods(
         ctx,
         msg,
+        proto_fqn,
         preserve_unknown_fields,
         features,
         &oneof_idents,
@@ -536,8 +537,8 @@ pub(crate) fn generate_view_with_nesting(
     Ok((top_level, mod_items))
 }
 
-/// Generate a custom `Default` impl for an eager/lazy view struct when a
-/// bare-stored enum field's default differs from the derived one.
+/// Generate a custom `Default` impl when a view contains a borrowed brand
+/// or a bare enum whose declared default differs from its derived default.
 ///
 /// Views normally derive `Default`. The exception is a proto2 required
 /// closed enum field opened by an enum-type override: `EnumValue::default()` is
@@ -558,10 +559,18 @@ pub(crate) fn custom_view_default_impl(
     // guard the owned message's does when a deprecated member is involved.
     let deprecated_field_allow = crate::message::deprecated_field_allow(ctx, msg, scope.proto_fqn);
 
-    // The triggering condition (bare open enum with a non-wire-zero declared
-    // default) can only arise through an enum-type feature override, so the
-    // default configuration skips the per-field scan entirely.
-    if !ctx.config.has_enum_type_overrides() {
+    // Borrowed brands use their own Default; reuse this emitter so presence
+    // bits, renamed fields, and enum defaults stay identical in both view families.
+    let has_extern_view = msg.field.iter().any(|field| {
+        let fqn = format!(
+            ".{}.{}",
+            scope.proto_fqn,
+            field.name.as_deref().unwrap_or("")
+        );
+        ctx.lookup_extern_field_path(&fqn)
+            .is_some_and(|entry| entry.view_path.is_some())
+    });
+    if !ctx.config.has_enum_type_overrides() && !has_extern_view {
         return Ok(None);
     }
 
@@ -569,7 +578,7 @@ pub(crate) fn custom_view_default_impl(
     // filter as `view_struct_field` mapping), oneof options, unknown fields,
     // required seen-bit words, phantom.
     let mut field_inits = Vec::new();
-    let mut has_custom = false;
+    let mut has_custom = has_extern_view;
     for field in &msg.field {
         if is_real_oneof_member(field) || !is_supported_field_type(field.r#type.unwrap_or_default())
         {
@@ -780,6 +789,32 @@ fn view_struct_field(
     )))
 }
 
+/// String view type shared by fields, oneof variants, and owned-view accessors.
+/// The configured brand path omits its lifetime; each use supplies its own.
+fn string_view_type(
+    scope: MessageScope<'_>,
+    field: &FieldDescriptorProto,
+    lt: &TokenStream,
+) -> Result<TokenStream, CodeGenError> {
+    let fqn = format!(
+        ".{}.{}",
+        scope.proto_fqn,
+        field.name.as_deref().unwrap_or("")
+    );
+    match scope
+        .ctx
+        .lookup_extern_field_path(&fqn)
+        .and_then(|entry| entry.view_path.as_deref())
+    {
+        Some(path) => {
+            let ty: syn::Type = syn::parse_str(path)
+                .map_err(|_| CodeGenError::InvalidTypePath(path.to_string()))?;
+            Ok(quote! { #ty<#lt> })
+        }
+        None => Ok(quote! { &#lt str }),
+    }
+}
+
 /// Field type for a singular (non-repeated, non-map) view field, with `lt` as
 /// the borrow lifetime (`'a` inside the view struct, `'_` in accessor return
 /// position on the generated owned-view wrapper).
@@ -798,7 +833,10 @@ pub(crate) fn view_singular_type(
 
     if is_explicit_presence_scalar(field, ty, features) {
         return Ok(match ty {
-            Type::TYPE_STRING => quote! { ::core::option::Option<&#lt str> },
+            Type::TYPE_STRING => {
+                let string_ty = string_view_type(scope, field, lt)?;
+                quote! { ::core::option::Option<#string_ty> }
+            }
             Type::TYPE_BYTES => quote! { ::core::option::Option<&#lt [u8]> },
             Type::TYPE_ENUM => {
                 let et = resolve_enum_ty(scope, field)?;
@@ -816,7 +854,7 @@ pub(crate) fn view_singular_type(
     }
 
     match ty {
-        Type::TYPE_STRING => Ok(quote! { &#lt str }),
+        Type::TYPE_STRING => string_view_type(scope, field, lt),
         Type::TYPE_BYTES => Ok(quote! { &#lt [u8] }),
         Type::TYPE_MESSAGE | Type::TYPE_GROUP => {
             let view_ty = resolve_view_ty_tokens(scope, field, lt)?;
@@ -849,7 +887,10 @@ pub(crate) fn view_repeated_type(
     let features = &crate::features::resolve_field(ctx, field, parent_features);
     let ty = effective_type(ctx, field, features);
     match ty {
-        Type::TYPE_STRING => Ok(quote! { ::buffa::RepeatedView<#lt, &#lt str> }),
+        Type::TYPE_STRING => {
+            let string_ty = string_view_type(scope, field, lt)?;
+            Ok(quote! { ::buffa::RepeatedView<#lt, #string_ty> })
+        }
         Type::TYPE_BYTES => Ok(quote! { ::buffa::RepeatedView<#lt, &#lt [u8]> }),
         Type::TYPE_MESSAGE | Type::TYPE_GROUP => {
             let view_ty = resolve_view_ty_tokens(scope, field, lt)?;
@@ -1112,7 +1153,7 @@ fn generate_oneof_view_enum(
             let ty = effective_type(ctx, f, features);
             let f_features = crate::features::resolve_field(ctx, f, features);
             let vty = match ty {
-                Type::TYPE_STRING => quote! { &'a str },
+                Type::TYPE_STRING => string_view_type(scope, f, &quote! { 'a })?,
                 Type::TYPE_BYTES => quote! { &'a [u8] },
                 Type::TYPE_MESSAGE | Type::TYPE_GROUP => {
                     let view_ty = resolve_view_ty_tokens(body_scope, f, &quote! { 'a })?;
@@ -1467,6 +1508,7 @@ pub(crate) fn scalar_decode_arm(
 ) -> Result<TokenStream, CodeGenError> {
     let MessageScope {
         ctx,
+        proto_fqn,
         features: parent_features,
         ..
     } = scope;
@@ -1476,6 +1518,7 @@ pub(crate) fn scalar_decode_arm(
         .name
         .as_deref()
         .ok_or(CodeGenError::MissingField("field.name"))?;
+    let field_fqn = format!(".{}.{}", proto_fqn, field_name);
     let field_number = validated_field_number(field)?;
     let ty = effective_type(ctx, field, features);
     let ident = ctx.field_ident(field_name, field.number.unwrap_or(0));
@@ -1486,7 +1529,12 @@ pub(crate) fn scalar_decode_arm(
     if is_explicit_presence_scalar(field, ty, features) {
         let assign = match ty {
             Type::TYPE_STRING => {
-                quote! { view.#ident = Some(::buffa::types::borrow_str(&mut cur)?); }
+                let decoded = ctx.wrap_extern_view_decode(
+                    &field_fqn,
+                    &quote! { &str },
+                    quote! { ::buffa::types::borrow_str(&mut cur)? },
+                )?;
+                quote! { view.#ident = Some(#decoded); }
             }
             Type::TYPE_BYTES => {
                 quote! { view.#ident = Some(::buffa::types::borrow_bytes(&mut cur)?); }
@@ -1516,7 +1564,12 @@ pub(crate) fn scalar_decode_arm(
     let bit_stmt = required_bit_stmt.cloned().unwrap_or_default();
     let assign = match ty {
         Type::TYPE_STRING => {
-            quote! { view.#ident = ::buffa::types::borrow_str(&mut cur)?; #bit_stmt }
+            let decoded = ctx.wrap_extern_view_decode(
+                &field_fqn,
+                &quote! { &str },
+                quote! { ::buffa::types::borrow_str(&mut cur)? },
+            )?;
+            quote! { view.#ident = #decoded; #bit_stmt }
         }
         Type::TYPE_BYTES => {
             quote! { view.#ident = ::buffa::types::borrow_bytes(&mut cur)?; #bit_stmt }
@@ -1580,6 +1633,7 @@ pub(crate) fn repeated_decode_arm(
 ) -> Result<TokenStream, CodeGenError> {
     let MessageScope {
         ctx,
+        proto_fqn,
         features: parent_features,
         ..
     } = scope;
@@ -1589,6 +1643,7 @@ pub(crate) fn repeated_decode_arm(
         .name
         .as_deref()
         .ok_or(CodeGenError::MissingField("field.name"))?;
+    let field_fqn = format!(".{}.{}", proto_fqn, field_name);
     let field_number = validated_field_number(field)?;
     let ty = effective_type(ctx, field, features);
     let ident = ctx.field_ident(field_name, field.number.unwrap_or(0));
@@ -1636,7 +1691,11 @@ pub(crate) fn repeated_decode_arm(
             &quote! { ::buffa::encoding::WireType::LengthDelimited },
         );
         let borrow = match ty {
-            Type::TYPE_STRING => quote! { ::buffa::types::borrow_str(&mut cur)? },
+            Type::TYPE_STRING => ctx.wrap_extern_view_decode(
+                &field_fqn,
+                &quote! { &str },
+                quote! { ::buffa::types::borrow_str(&mut cur)? },
+            )?,
             Type::TYPE_BYTES => quote! { ::buffa::types::borrow_bytes(&mut cur)? },
             // Message and group are handled by early returns above; the
             // remaining types satisfy `is_packed_type` and never reach this
@@ -1926,7 +1985,12 @@ pub(crate) fn oneof_decode_arms(
     fields: &[&FieldDescriptorProto],
     view_oneof_prefix: &TokenStream,
 ) -> Result<Vec<TokenStream>, CodeGenError> {
-    let MessageScope { ctx, features, .. } = scope;
+    let MessageScope {
+        ctx,
+        proto_fqn,
+        features,
+        ..
+    } = scope;
     let preserve_unknown_fields = scope.preserve_unknown_fields();
     let field_ident = ctx.oneof_ident(oneof_name);
     let view_enum: TokenStream = quote! { #view_oneof_prefix #base_ident };
@@ -1938,6 +2002,7 @@ pub(crate) fn oneof_decode_arms(
                 .name
                 .as_deref()
                 .ok_or(CodeGenError::MissingField("field.name"))?;
+            let field_fqn = format!(".{}.{}", proto_fqn, name);
             let field_number = validated_field_number(field)?;
             let ty = effective_type(ctx, field, features);
             let field_features = crate::features::resolve_field(ctx, field, features);
@@ -1946,7 +2011,11 @@ pub(crate) fn oneof_decode_arms(
             let wire_check = wire_type_check(&quote! { tag }, &wire_type);
 
             let value = match ty {
-                Type::TYPE_STRING => quote! { ::buffa::types::borrow_str(&mut cur)? },
+                Type::TYPE_STRING => ctx.wrap_extern_view_decode(
+                    &field_fqn,
+                    &quote! { &str },
+                    quote! { ::buffa::types::borrow_str(&mut cur)? },
+                )?,
                 Type::TYPE_BYTES => quote! { ::buffa::types::borrow_bytes(&mut cur)? },
                 Type::TYPE_MESSAGE => {
                     let vt = resolve_view_decode_tokens(scope, field)?;
@@ -2065,7 +2134,7 @@ fn build_to_owned_fields(
         }
         let ty = effective_type(ctx, field, features);
         let init = if is_repeated {
-            repeated_to_owned(scope, ty, &ident, name)
+            repeated_to_owned(scope, ty, &ident, name)?
         } else {
             singular_to_owned(scope, field, ty, &ident, name)?
         };
@@ -2103,7 +2172,7 @@ fn build_to_owned_fields(
                     .ok_or(CodeGenError::MissingField("field.name"))?;
                 let variant = crate::oneof::oneof_variant_ident(fname);
                 let ty = effective_type(ctx, f, features);
-                let conv = oneof_variant_to_owned(scope, ty, oneof_name, fname);
+                let conv = oneof_variant_to_owned(scope, ty, oneof_name, fname)?;
                 Ok(quote! {
                     #view_enum::#variant(v) => #owned_enum::#variant(#conv),
                 })
@@ -2177,6 +2246,8 @@ pub(crate) fn singular_to_owned(
         features,
         ..
     } = scope;
+    let field_fqn = format!(".{proto_fqn}.{field_name}");
+
     if is_explicit_presence_scalar(field, ty, features) {
         return Ok(match ty {
             Type::TYPE_STRING => {
@@ -2184,7 +2255,9 @@ pub(crate) fn singular_to_owned(
                 // other reprs pass `ProtoString::copy_from_str` directly rather than
                 // wrapping it in a closure (avoids clippy::redundant_closure in
                 // the consumer crate). Inference picks the target from the field.
-                if field_string_repr(ctx, proto_fqn, field_name).is_default() {
+                if let Some(inner) = ctx.try_wrap_extern_view_to_owned(&field_fqn, quote! { v })? {
+                    quote! { self.#ident.map(|v| #inner) }
+                } else if field_string_repr(ctx, proto_fqn, field_name).is_default() {
                     quote! { self.#ident.map(|s| s.to_string()) }
                 } else {
                     quote! { self.#ident.map(::buffa::ProtoString::copy_from_str) }
@@ -2194,14 +2267,27 @@ pub(crate) fn singular_to_owned(
                 let conv = bytes_to_owned(ctx, proto_fqn, field_name, quote! { b });
                 quote! { self.#ident.map(|b| #conv) }
             }
+            // Numeric explicit-presence: map through From<Inner> if extern.
+            t if crate::impl_text::is_extern_eligible_numeric(t) => {
+                let inner_ty = crate::impl_text::extern_inner_ty(t);
+                match ctx.try_extern_view_numeric_from_path(&field_fqn, &inner_ty)? {
+                    Some(from_path) => quote! { self.#ident.map(#from_path) },
+                    None => quote! { self.#ident },
+                }
+            }
             _ => quote! { self.#ident },
         });
     }
     Ok(match ty {
-        Type::TYPE_STRING => str_view_to_owned(
-            field_string_repr(ctx, proto_fqn, field_name),
-            quote! { self.#ident },
-        ),
+        Type::TYPE_STRING => {
+            match ctx.try_wrap_extern_view_to_owned(&field_fqn, quote! { self.#ident })? {
+                Some(expr) => expr,
+                None => str_view_to_owned(
+                    field_string_repr(ctx, proto_fqn, field_name),
+                    quote! { self.#ident },
+                ),
+            }
+        }
         Type::TYPE_BYTES => bytes_to_owned(ctx, proto_fqn, field_name, quote! { self.#ident }),
         Type::TYPE_MESSAGE | Type::TYPE_GROUP => {
             let owned_path = resolve_owned_path(scope, field)?;
@@ -2222,6 +2308,18 @@ pub(crate) fn singular_to_owned(
                 }
             }
         }
+        // Numeric implicit-presence: wrap through From<Inner> if extern.
+        t if crate::impl_text::is_extern_eligible_numeric(t) => {
+            let inner_ty = crate::impl_text::extern_inner_ty(t);
+            match ctx.try_wrap_extern_view_numeric_to_owned(
+                &field_fqn,
+                &inner_ty,
+                quote! { self.#ident },
+            )? {
+                Some(expr) => expr,
+                None => quote! { self.#ident },
+            }
+        }
         _ => quote! { self.#ident },
     })
 }
@@ -2231,14 +2329,20 @@ pub(crate) fn repeated_to_owned(
     ty: Type,
     ident: &proc_macro2::Ident,
     field_name: &str,
-) -> TokenStream {
+) -> Result<TokenStream, CodeGenError> {
     let MessageScope { ctx, proto_fqn, .. } = scope;
-    match ty {
+    let field_fqn = format!(".{proto_fqn}.{field_name}");
+    Ok(match ty {
         Type::TYPE_STRING => {
-            // RepeatedView<&str>::iter() yields `&&str` (double ref).
-            let conv =
-                str_view_to_owned(field_string_repr(ctx, proto_fqn, field_name), quote! { s });
-            quote! { self.#ident.iter().map(|s| #conv).collect() }
+            if let Some(conv) = ctx.try_wrap_extern_view_to_owned(&field_fqn, quote! { s })? {
+                // Both borrowed strings and view brands are Copy. Convert
+                // values so the helper can borrow without an `&*s` reborrow.
+                quote! { self.#ident.iter().copied().map(|s| #conv).collect() }
+            } else {
+                let conv =
+                    str_view_to_owned(field_string_repr(ctx, proto_fqn, field_name), quote! { s });
+                quote! { self.#ident.iter().map(|s| #conv).collect() }
+            }
         }
         Type::TYPE_BYTES => {
             // Vec<&[u8]>::iter() → b: &&[u8]. bytes_to_owned handles double-ref.
@@ -2253,6 +2357,21 @@ pub(crate) fn repeated_to_owned(
                     .collect::<::core::result::Result<_, ::buffa::DecodeError>>()?
             }
         }
+        // Numeric repeated: wrap each element through From<Inner> if extern.
+        t if crate::impl_text::is_extern_eligible_numeric(t) => {
+            let inner_ty = crate::impl_text::extern_inner_ty(t);
+            match ctx.try_extern_view_numeric_from_path(&field_fqn, &inner_ty)? {
+                Some(from_path) => {
+                    quote! { self.#ident.iter().copied().map(#from_path).collect() }
+                }
+                None if crate::impl_message::field_repeated_repr(ctx, proto_fqn, field_name)
+                    .is_default() =>
+                {
+                    quote! { self.#ident.to_vec() }
+                }
+                None => quote! { self.#ident.iter().copied().collect() },
+            }
+        }
         // Scalar elements. The default `Vec` uses `to_vec()` (byte-identical to
         // a build without the knob); a custom collection collects the copied
         // scalars via `FromIterator`, since `to_vec()` would force a `Vec`.
@@ -2263,7 +2382,7 @@ pub(crate) fn repeated_to_owned(
                 quote! { self.#ident.iter().copied().collect() }
             }
         }
-    }
+    })
 }
 
 pub(crate) fn map_to_owned_expr(
@@ -2349,12 +2468,35 @@ pub(crate) fn oneof_variant_to_owned(
     ty: Type,
     oneof_name: &str,
     field_name: &str,
-) -> TokenStream {
+) -> Result<TokenStream, CodeGenError> {
     let MessageScope { ctx, proto_fqn, .. } = scope;
-    match ty {
+    Ok(match ty {
         Type::TYPE_STRING => {
-            // Match ergonomics on `&ViewEnum` binds `v` as `&&str` (double ref).
-            str_view_to_owned(field_string_repr(ctx, proto_fqn, field_name), quote! { v })
+            let field_fqn = format!(".{proto_fqn}.{field_name}");
+            // When view_path is set the variant body is BrandRef<'a>, not &'a str.
+            // The match arm binds `v: &Variant` via match-ergonomics, so `v`
+            // is already the borrow shape `From<&BrandRef<'_>>` (or
+            // `From<&str>`) wants. Build the conversion inline rather than
+            // routing through `wrap_extern_view_to_owned`, which always
+            // prepends a fresh `&` and would produce `&&Variant`.
+            if let Some(entry) = ctx.lookup_extern_field_path(&field_fqn) {
+                let owned_ty: syn::Type = syn::parse_str(&entry.owned_path)
+                    .map_err(|_| CodeGenError::InvalidTypePath(entry.owned_path.clone()))?;
+                match entry.view_path.as_deref() {
+                    Some(view_path) => {
+                        let view_ty: syn::Type = syn::parse_str(view_path)
+                            .map_err(|_| CodeGenError::InvalidTypePath(view_path.to_string()))?;
+                        quote! {
+                            <#owned_ty as ::core::convert::From<&#view_ty<'_>>>::from(v)
+                        }
+                    }
+                    None => quote! {
+                        <#owned_ty as ::core::convert::From<&str>>::from(v)
+                    },
+                }
+            } else {
+                str_view_to_owned(field_string_repr(ctx, proto_fqn, field_name), quote! { v })
+            }
         }
         // match-ergonomics on &ViewEnum → v: &&[u8]. bytes_to_owned handles it.
         Type::TYPE_BYTES => bytes_to_owned(ctx, proto_fqn, field_name, quote! { v }),
@@ -2378,8 +2520,14 @@ pub(crate) fn oneof_variant_to_owned(
                 owned
             }
         }
+        t if crate::impl_text::is_extern_eligible_numeric(t) => {
+            let field_fqn = format!(".{proto_fqn}.{field_name}");
+            let inner_ty = crate::impl_text::extern_inner_ty(t);
+            ctx.try_wrap_extern_view_numeric_to_owned(&field_fqn, &inner_ty, quote! { *v })?
+                .unwrap_or_else(|| quote! { *v })
+        }
         _ => quote! { *v },
-    }
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -2599,8 +2747,29 @@ pub(crate) fn view_field_serialize_stmt(
         });
     }
 
+    // Branded borrowed strings expose their wire value through AsRef<str>;
+    // the borrowed brand does not need serde traits.
+    let field_fqn = format!(".{}.{}", scope.proto_fqn, field_name);
+    let has_view_brand = ty == Type::TYPE_STRING
+        && ctx
+            .lookup_extern_field_path(&field_fqn)
+            .is_some_and(|entry| entry.view_path.is_some());
+
     // ── Repeated field ────────────────────────────────────────────────────────
     if is_repeated {
+        if has_view_brand {
+            return Ok(quote! {
+                if !self.#ident.is_empty() {
+                    struct _Strings<'__x, T>(&'__x [T]);
+                    impl<T: ::core::convert::AsRef<str>> ::serde::Serialize for _Strings<'_, T> {
+                        fn serialize<__S: ::serde::Serializer>(&self, __s: __S) -> ::core::result::Result<__S::Ok, __S::Error> {
+                            __s.collect_seq(self.0.iter().map(::core::convert::AsRef::<str>::as_ref))
+                        }
+                    }
+                    __map.serialize_entry(#json_name, &_Strings(&self.#ident))?;
+                }
+            });
+        }
         let seq_adapter = match ty {
             Type::TYPE_BYTES => quote! { ::buffa::json_helpers::BytesSeqJson },
             Type::TYPE_ENUM if is_closed_enum(&f_features) => {
@@ -2633,11 +2802,18 @@ pub(crate) fn view_field_serialize_stmt(
         // opt_* helpers from json_helpers take &Option<owned_T>, not &Option<view_T>.
         // Handle each case inline so the view's Option<&str>/Option<&[u8]> work.
         let entry = match ty {
-            Type::TYPE_STRING => quote! {
-                if let ::core::option::Option::Some(__v) = self.#ident {
-                    __map.serialize_entry(#json_name, __v)?;
+            Type::TYPE_STRING => {
+                let value = if has_view_brand {
+                    ctx.wrap_extern_view_encode_ref(&field_fqn, &quote! { str }, quote! { &__v })?
+                } else {
+                    quote! { __v }
+                };
+                quote! {
+                    if let ::core::option::Option::Some(__v) = self.#ident {
+                        __map.serialize_entry(#json_name, #value)?;
+                    }
                 }
-            },
+            }
             Type::TYPE_BYTES => quote! {
                 if let ::core::option::Option::Some(__v) = self.#ident {
                     __map.serialize_entry(
@@ -2682,10 +2858,21 @@ pub(crate) fn view_field_serialize_stmt(
 
     // ── Singular fields ───────────────────────────────────────────────────────
     let (skip_cond, serialize_stmt) = match ty {
-        Type::TYPE_STRING => (
-            quote! { !::buffa::json_helpers::skip_if::is_empty_str(self.#ident) },
-            quote! { __map.serialize_entry(#json_name, self.#ident)?; },
-        ),
+        Type::TYPE_STRING => {
+            let value = if has_view_brand {
+                ctx.wrap_extern_view_encode_ref(
+                    &field_fqn,
+                    &quote! { str },
+                    quote! { &self.#ident },
+                )?
+            } else {
+                quote! { self.#ident }
+            };
+            (
+                quote! { !::buffa::json_helpers::skip_if::is_empty_str(#value) },
+                quote! { __map.serialize_entry(#json_name, #value)?; },
+            )
+        }
         Type::TYPE_BYTES => (
             quote! { !::buffa::json_helpers::skip_if::is_empty_bytes(self.#ident) },
             quote! {
@@ -2821,8 +3008,10 @@ pub(crate) fn view_oneof_serialize_arm(
     // Pattern match on &ViewEnum gives v: &inner_type (with match ergonomics).
     let arm_body = match ty {
         Type::TYPE_STRING => {
-            // v: &&str — deref coercion from &&str to &str at the serialize_entry call.
-            quote! { __map.serialize_entry(#json_name, v)?; }
+            let field_fqn = format!(".{}.{}", scope.proto_fqn, name);
+            let value =
+                ctx.wrap_extern_view_encode_ref(&field_fqn, &quote! { str }, quote! { v })?;
+            quote! { __map.serialize_entry(#json_name, #value)?; }
         }
         Type::TYPE_BYTES => {
             // v: &&[u8] — deref coercion to &[u8] at the adapter field.

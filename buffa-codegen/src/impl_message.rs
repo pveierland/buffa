@@ -26,6 +26,58 @@ use crate::message::{find_map_entry, is_closed_enum};
 use crate::CodeGenError;
 use buffa::encoding::MAX_FIELD_NUMBER;
 
+/// Which side of the codegen split is being emitted for. Selects between
+/// the owned-side wrap helpers (which match against
+/// `extern_field_paths.owned_path`) and the view-side wrap helpers (which
+/// match against `extern_field_paths.view_path`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum EmissionSide {
+    Owned,
+    View,
+}
+
+/// Owned/view dispatching wrapper for `wrap_extern_*_encode_ref`.
+///
+/// On the owned side this matches `extern_field_paths.owned_path` and emits
+/// `<Owned as AsRef<String>>::as_ref(...)`; on the view side it matches
+/// `view_path` and emits `<View as AsRef<str>>::as_ref(...)`. Returns the
+/// original `field_ref` unchanged when no entry / no `view_path` matches.
+fn wrap_encode_ref(
+    ctx: &crate::context::CodeGenContext,
+    side: EmissionSide,
+    fqn: &str,
+    inner_ty: &proc_macro2::TokenStream,
+    field_ref: proc_macro2::TokenStream,
+) -> Result<proc_macro2::TokenStream, crate::CodeGenError> {
+    match side {
+        EmissionSide::Owned => ctx.wrap_extern_encode_ref(fqn, inner_ty, field_ref),
+        EmissionSide::View => ctx.wrap_extern_view_encode_ref(fqn, inner_ty, field_ref),
+    }
+}
+
+/// Owned/view dispatching wrapper for `wrap_extern_*_encode_value`.
+///
+/// On the owned side this emits `*<Owned as AsRef<Inner>>::as_ref(&v)` for
+/// numeric extern fields. On the view side numeric `view_path`s are rare
+/// (validation rejects them on scalar fields today), so the view wrap is
+/// usually a no-op — the helper returns `field_value` unchanged when no
+/// entry / no `view_path` matches.
+fn wrap_encode_value(
+    ctx: &crate::context::CodeGenContext,
+    side: EmissionSide,
+    fqn: &str,
+    inner_ty: &proc_macro2::TokenStream,
+    field_value: proc_macro2::TokenStream,
+    field_ref: proc_macro2::TokenStream,
+) -> Result<proc_macro2::TokenStream, crate::CodeGenError> {
+    match side {
+        EmissionSide::Owned => ctx.wrap_extern_encode_value(fqn, inner_ty, field_value, field_ref),
+        EmissionSide::View => {
+            ctx.wrap_extern_view_encode_value(fqn, inner_ty, field_value, field_ref)
+        }
+    }
+}
+
 /// Extract and validate the field number from a descriptor, returning a `u32`.
 ///
 /// Protobuf field numbers must be in `[1, MAX_FIELD_NUMBER]`.
@@ -430,8 +482,20 @@ pub fn generate_message_impl(
     for kind in per_field {
         match kind {
             FieldKind::Scalar(f) => {
-                compute_stmts.push(scalar_compute_size_stmt(ctx, f, features)?);
-                write_stmts.push(scalar_write_to_stmt(ctx, f, features)?);
+                compute_stmts.push(scalar_compute_size_stmt(
+                    ctx,
+                    f,
+                    EmissionSide::Owned,
+                    proto_fqn,
+                    features,
+                )?);
+                write_stmts.push(scalar_write_to_stmt(
+                    ctx,
+                    f,
+                    EmissionSide::Owned,
+                    proto_fqn,
+                    features,
+                )?);
                 merge_arms.push(scalar_merge_arm(
                     ctx,
                     f,
@@ -450,8 +514,22 @@ pub fn generate_message_impl(
             }
             FieldKind::Repeated(f) => {
                 let repr = field_repeated_repr(ctx, proto_fqn, f.name.as_deref().unwrap_or(""));
-                compute_stmts.push(repeated_compute_size_stmt(ctx, f, features, &repr)?);
-                write_stmts.push(repeated_write_to_stmt(ctx, f, features, &repr)?);
+                compute_stmts.push(repeated_compute_size_stmt(
+                    ctx,
+                    f,
+                    EmissionSide::Owned,
+                    proto_fqn,
+                    features,
+                    &repr,
+                )?);
+                write_stmts.push(repeated_write_to_stmt(
+                    ctx,
+                    f,
+                    EmissionSide::Owned,
+                    proto_fqn,
+                    features,
+                    &repr,
+                )?);
                 merge_arms.push(repeated_merge_arm(
                     ctx,
                     f,
@@ -799,6 +877,7 @@ fn lazy_fragment_encode_stmts(
 pub(crate) fn build_view_encode_methods(
     ctx: &CodeGenContext,
     msg: &DescriptorProto,
+    proto_fqn: &str,
     preserve_unknown_fields: bool,
     features: &ResolvedFeatures,
     oneof_idents: &std::collections::HashMap<usize, proc_macro2::Ident>,
@@ -830,22 +909,39 @@ pub(crate) fn build_view_encode_methods(
                 write_stmts.push(write);
             }
             FieldKind::Scalar(f) => {
-                compute_stmts.push(scalar_compute_size_stmt(ctx, f, features)?);
-                write_stmts.push(scalar_write_to_stmt(ctx, f, features)?);
+                // View-side emission passes `EmissionSide::View` so the
+                // scalar stmt builders dispatch to `wrap_extern_view_encode_*`,
+                // which wrap through `view_path` (when set) and otherwise
+                // return the raw `&self.field` reference unchanged.
+                compute_stmts.push(scalar_compute_size_stmt(
+                    ctx,
+                    f,
+                    EmissionSide::View,
+                    proto_fqn,
+                    features,
+                )?);
+                write_stmts.push(scalar_write_to_stmt(
+                    ctx,
+                    f,
+                    EmissionSide::View,
+                    proto_fqn,
+                    features,
+                )?);
             }
             FieldKind::Repeated(f) => {
-                // The view's repeated fields are always borrowed `RepeatedView`s,
-                // independent of the owned collection's `RepeatedRepr`, so the
-                // default `&self.field` iteration form always applies here.
                 compute_stmts.push(repeated_compute_size_stmt(
                     ctx,
                     f,
+                    EmissionSide::View,
+                    proto_fqn,
                     features,
                     &crate::RepeatedRepr::Vec,
                 )?);
                 write_stmts.push(repeated_write_to_stmt(
                     ctx,
                     f,
+                    EmissionSide::View,
+                    proto_fqn,
                     features,
                     &crate::RepeatedRepr::Vec,
                 )?);
@@ -876,15 +972,34 @@ pub(crate) fn build_view_encode_methods(
                 for field in fields {
                     let field_number = validated_field_number(field)?;
                     let ty = effective_type(ctx, field, features);
-                    let variant = crate::oneof::oneof_variant_ident(
-                        field
-                            .name
-                            .as_deref()
-                            .ok_or(CodeGenError::MissingField("field.name"))?,
-                    );
+                    let field_name = field
+                        .name
+                        .as_deref()
+                        .ok_or(CodeGenError::MissingField("field.name"))?;
+                    let variant = crate::oneof::oneof_variant_ident(field_name);
                     let tag_len = tag_encoded_len(field_number, wire_type_byte(ty));
-                    size_arms.push(oneof_size_arm(&qualified, &variant, tag_len, ty));
-                    write_arms.push(oneof_write_arm(&qualified, &variant, field_number, ty));
+                    // View-side oneof arms: pass the actual FQN and EmissionSide::View
+                    // so that string variants with view_path get projected through
+                    // <ViewBrand as AsRef<str>>::as_ref(x) rather than a bare x: &str.
+                    let variant_field_fqn = format!(".{proto_fqn}.{field_name}");
+                    size_arms.push(oneof_size_arm(
+                        ctx,
+                        EmissionSide::View,
+                        &variant_field_fqn,
+                        &qualified,
+                        &variant,
+                        tag_len,
+                        ty,
+                    )?);
+                    write_arms.push(oneof_write_arm(
+                        ctx,
+                        EmissionSide::View,
+                        &variant_field_fqn,
+                        &qualified,
+                        &variant,
+                        field_number,
+                        ty,
+                    )?);
                 }
                 compute_stmts.push(quote! {
                     if let ::core::option::Option::Some(ref v) = self.#field_ident {
@@ -1208,6 +1323,18 @@ fn scalar_clear_stmt(
         field_string_repr(ctx, proto_fqn, field_name),
         &bytes_repr,
     )? {
+        let field_fqn = format!(".{proto_fqn}.{field_name}");
+        let default_expr = if ctx.lookup_extern_field_path(&field_fqn).is_some()
+            && (ty == Type::TYPE_STRING || crate::impl_text::is_extern_eligible_numeric(ty))
+        {
+            ctx.wrap_extern_decode(
+                &field_fqn,
+                &crate::impl_text::extern_inner_ty(ty),
+                default_expr,
+            )?
+        } else {
+            default_expr
+        };
         return Ok(quote! { self.#ident = #default_expr; });
     }
 
@@ -1221,6 +1348,40 @@ fn scalar_clear_stmt(
         nesting,
     )? {
         return Ok(quote! { self.#ident = #default_expr; });
+    }
+
+    // Implicit-presence string/numeric scalar fields with an
+    // `extern_field_paths` entry must clear to the brand's
+    // `Default::default()`. Without this, clear() would emit
+    // `self.foo = 0u32;` (numeric) or `self.foo.clear()` (string),
+    // both of which mis-type when `self.foo` is a brand wrapper.
+    // Explicit-presence (Option<T>) fields short-circuit above; bytes
+    // is excluded by the validator; bool is not in the documented
+    // wire-type allowlist for `extern_field_paths`.
+    let field_fqn = format!(".{proto_fqn}.{field_name}");
+    if matches!(
+        ty,
+        Type::TYPE_STRING
+            | Type::TYPE_INT32
+            | Type::TYPE_SINT32
+            | Type::TYPE_SFIXED32
+            | Type::TYPE_INT64
+            | Type::TYPE_SINT64
+            | Type::TYPE_SFIXED64
+            | Type::TYPE_UINT32
+            | Type::TYPE_FIXED32
+            | Type::TYPE_UINT64
+            | Type::TYPE_FIXED64
+            | Type::TYPE_FLOAT
+            | Type::TYPE_DOUBLE
+    ) {
+        if let Some(entry) = ctx.lookup_extern_field_path(&field_fqn) {
+            let owned_ty: syn::Type = syn::parse_str(&entry.owned_path)
+                .map_err(|_| CodeGenError::InvalidTypePath(entry.owned_path.clone()))?;
+            return Ok(quote! {
+                self.#ident = <#owned_ty as ::core::default::Default>::default();
+            });
+        }
     }
 
     match ty {
@@ -1525,23 +1686,32 @@ pub(crate) fn extend_packed_varint_fn_token(ty: Type) -> Option<TokenStream> {
     }
 }
 
-pub(crate) fn is_non_default_expr(ty: Type, field_ident: &Ident) -> TokenStream {
+/// Check scalar presence using the projected value. `is_branded` indicates a
+/// dereference expression; floats then need parentheses before `.to_bits()`.
+/// Raw field accesses retain upstream's output without extra parentheses.
+pub(crate) fn is_non_default_expr(
+    ty: Type,
+    value_expr: &TokenStream,
+    is_branded: bool,
+) -> TokenStream {
     match ty {
         Type::TYPE_INT32 | Type::TYPE_SINT32 | Type::TYPE_SFIXED32 => {
-            quote! { self.#field_ident != 0i32 }
+            quote! { #value_expr != 0i32 }
         }
         Type::TYPE_INT64 | Type::TYPE_SINT64 | Type::TYPE_SFIXED64 => {
-            quote! { self.#field_ident != 0i64 }
+            quote! { #value_expr != 0i64 }
         }
-        Type::TYPE_UINT32 | Type::TYPE_FIXED32 => quote! { self.#field_ident != 0u32 },
-        Type::TYPE_UINT64 | Type::TYPE_FIXED64 => quote! { self.#field_ident != 0u64 },
+        Type::TYPE_UINT32 | Type::TYPE_FIXED32 => quote! { #value_expr != 0u32 },
+        Type::TYPE_UINT64 | Type::TYPE_FIXED64 => quote! { #value_expr != 0u64 },
         // Float presence is by bit pattern: `to_bits() != 0` is true for NaN
         // (serialized) and for -0.0 (also serialized — the proto3 spec treats
         // only IEEE +0.0 as the default, and the conformance suite checks
         // that -0.0 round-trips through an implicit-presence field).
-        Type::TYPE_FLOAT => quote! { self.#field_ident.to_bits() != 0u32 },
-        Type::TYPE_DOUBLE => quote! { self.#field_ident.to_bits() != 0u64 },
-        Type::TYPE_BOOL => quote! { self.#field_ident },
+        Type::TYPE_FLOAT if is_branded => quote! { (#value_expr).to_bits() != 0u32 },
+        Type::TYPE_DOUBLE if is_branded => quote! { (#value_expr).to_bits() != 0u64 },
+        Type::TYPE_FLOAT => quote! { #value_expr.to_bits() != 0u32 },
+        Type::TYPE_DOUBLE => quote! { #value_expr.to_bits() != 0u64 },
+        Type::TYPE_BOOL => quote! { #value_expr },
         Type::TYPE_STRING
         | Type::TYPE_BYTES
         | Type::TYPE_ENUM
@@ -1586,6 +1756,8 @@ const fn tag_encoded_len(field_number: u32, wire_type: u8) -> u64 {
 fn scalar_compute_size_stmt(
     ctx: &CodeGenContext,
     field: &FieldDescriptorProto,
+    side: EmissionSide,
+    proto_fqn: &str,
     features: &ResolvedFeatures,
 ) -> Result<TokenStream, CodeGenError> {
     let field_name = field
@@ -1600,16 +1772,25 @@ fn scalar_compute_size_stmt(
     // equals the type default (zero / empty).  All other non-optional scalars
     // use proto3-style default-value suppression.
     let is_proto2_required = is_required_field(field, features);
+    // `extern_field_paths` applies to both sides. On the owned side
+    // `wrap_encode_ref/value` route through `extern.owned_path`; on the view
+    // side they route through `extern.view_path` (no-op when unset).
+    let extern_fqn = format!(".{proto_fqn}.{field_name}");
+    let extern_fqn: &str = &extern_fqn;
 
     // Explicit-presence field (proto3 `optional` or proto2 `optional`): encoded as
     // Option<T>; always encode when Some regardless of the field value.
     if is_explicit_presence_scalar(field, ty, features) {
         return match ty {
-            Type::TYPE_STRING => Ok(quote! {
-                if let Some(ref v) = self.#ident {
-                    size += #tag_len + ::buffa::types::string_encoded_len(v) as u64;
-                }
-            }),
+            Type::TYPE_STRING => {
+                let inner_ty = crate::impl_text::extern_inner_ty(ty);
+                let v_ref = wrap_encode_ref(ctx, side, extern_fqn, &inner_ty, quote! { v })?;
+                Ok(quote! {
+                    if let Some(ref v) = self.#ident {
+                        size += #tag_len + ::buffa::types::string_encoded_len(#v_ref) as u64;
+                    }
+                })
+            }
             Type::TYPE_BYTES => Ok(quote! {
                 if let Some(ref v) = self.#ident {
                     size += #tag_len + ::buffa::types::bytes_encoded_len(v) as u64;
@@ -1624,8 +1805,7 @@ fn scalar_compute_size_stmt(
                 // Fixed-size types (Fixed32, Float, Bool, …) use a constant;
                 // no need to bind the value, which would trigger an unused-
                 // variable warning in downstream generated code.
-                let v = quote! { v };
-                let size_expr = type_encoded_size_expr(ty, &v);
+                let extern_match = ctx.lookup_extern_field_path(extern_fqn).map(|_| extern_fqn);
                 if matches!(
                     ty,
                     Type::TYPE_FIXED32
@@ -1636,12 +1816,30 @@ fn scalar_compute_size_stmt(
                         | Type::TYPE_DOUBLE
                         | Type::TYPE_BOOL
                 ) {
+                    // Fixed-width size_expr is a constant and never references
+                    // the bound value, so the `is_some()` form preserves the
+                    // existing no-unused-`v` shape on both extern and
+                    // non-extern paths.
+                    let size_expr = type_encoded_size_expr(ty, &quote! { v });
                     Ok(quote! {
                         if self.#ident.is_some() {
                             size += #tag_len + #size_expr;
                         }
                     })
+                } else if let Some(fqn) = extern_match {
+                    // Extern path: bind `v: &Owned` (the field is non-`Copy`)
+                    // and route through the explicit-trait `AsRef` deref.
+                    let inner_ty = crate::impl_text::extern_inner_ty(ty);
+                    let v_token =
+                        wrap_encode_value(ctx, side, fqn, &inner_ty, quote! { *v }, quote! { v })?;
+                    let size_expr = type_encoded_size_expr(ty, &v_token);
+                    Ok(quote! {
+                        if let Some(ref v) = self.#ident {
+                            size += #tag_len + #size_expr;
+                        }
+                    })
                 } else {
+                    let size_expr = type_encoded_size_expr(ty, &quote! { v });
                     Ok(quote! {
                         if let Some(v) = self.#ident {
                             size += #tag_len + #size_expr;
@@ -1655,12 +1853,29 @@ fn scalar_compute_size_stmt(
     // Length-delimited and enum types need different size expressions.
     match ty {
         Type::TYPE_STRING => {
+            let inner_ty = crate::impl_text::extern_inner_ty(ty);
+            let field_ref =
+                wrap_encode_ref(ctx, side, extern_fqn, &inner_ty, quote! { &self.#ident })?;
+            // The `is_empty()` operand must route through the brand wrap when
+            // an `extern_field_paths` entry applies, so it calls
+            // `String::is_empty` / `str::is_empty` on the inner value rather
+            // than on the brand (which doesn't impl `is_empty`). When no
+            // extern entry applies we keep the prior `self.#ident.is_empty()`
+            // form to preserve the byte-identical baseline emit.
+            let has_brand = ctx
+                .lookup_extern_field_path(extern_fqn)
+                .is_some_and(|entry| side == EmissionSide::Owned || entry.view_path.is_some());
+            let is_empty = if has_brand {
+                quote! { #field_ref.is_empty() }
+            } else {
+                quote! { self.#ident.is_empty() }
+            };
             return Ok(if is_proto2_required {
-                quote! { size += #tag_len + ::buffa::types::string_encoded_len(&self.#ident) as u64; }
+                quote! { size += #tag_len + ::buffa::types::string_encoded_len(#field_ref) as u64; }
             } else {
                 quote! {
-                    if !self.#ident.is_empty() {
-                        size += #tag_len + ::buffa::types::string_encoded_len(&self.#ident) as u64;
+                    if !#is_empty {
+                        size += #tag_len + ::buffa::types::string_encoded_len(#field_ref) as u64;
                     }
                 }
             });
@@ -1724,12 +1939,26 @@ fn scalar_compute_size_stmt(
     }
 
     // Numeric scalars.
-    let val = quote! { self.#ident };
+    let val = if ctx.lookup_extern_field_path(extern_fqn).is_some() {
+        let inner_ty = crate::impl_text::extern_inner_ty(ty);
+        wrap_encode_value(
+            ctx,
+            side,
+            extern_fqn,
+            &inner_ty,
+            quote! { self.#ident },
+            quote! { &self.#ident },
+        )?
+    } else {
+        quote! { self.#ident }
+    };
     let size_expr = type_encoded_size_expr(ty, &val);
     Ok(if is_proto2_required {
         quote! { size += #tag_len + #size_expr; }
     } else {
-        let is_non_default = is_non_default_expr(ty, &ident);
+        let is_branded =
+            side == EmissionSide::Owned && ctx.lookup_extern_field_path(extern_fqn).is_some();
+        let is_non_default = is_non_default_expr(ty, &val, is_branded);
         quote! {
             if #is_non_default {
                 size += #tag_len + #size_expr;
@@ -1741,6 +1970,8 @@ fn scalar_compute_size_stmt(
 fn scalar_write_to_stmt(
     ctx: &CodeGenContext,
     field: &FieldDescriptorProto,
+    side: EmissionSide,
+    proto_fqn: &str,
     features: &ResolvedFeatures,
 ) -> Result<TokenStream, CodeGenError> {
     let field_name = field
@@ -1751,15 +1982,24 @@ fn scalar_write_to_stmt(
     let ty = effective_type(ctx, field, features);
     let ident = ctx.field_ident(field_name, field.number.unwrap_or(0));
     let is_proto2_required = is_required_field(field, features);
+    // `extern_field_paths` applies to both sides. On the owned side
+    // `wrap_encode_ref/value` route through `extern.owned_path`; on the view
+    // side they route through `extern.view_path` (no-op when unset).
+    let extern_fqn = format!(".{proto_fqn}.{field_name}");
+    let extern_fqn: &str = &extern_fqn;
 
     // Explicit-presence field: encoded as Option<T>; always encode when Some.
     if is_explicit_presence_scalar(field, ty, features) {
         return match ty {
-            Type::TYPE_STRING => Ok(quote! {
-                if let Some(ref v) = self.#ident {
-                    ::buffa::types::put_string_field(#field_number, v, buf);
-                }
-            }),
+            Type::TYPE_STRING => {
+                let inner_ty = crate::impl_text::extern_inner_ty(ty);
+                let v_ref = wrap_encode_ref(ctx, side, extern_fqn, &inner_ty, quote! { v })?;
+                Ok(quote! {
+                    if let Some(ref v) = self.#ident {
+                        ::buffa::types::put_string_field(#field_number, #v_ref, buf);
+                    }
+                })
+            }
             Type::TYPE_BYTES => Ok(quote! {
                 if let Some(ref v) = self.#ident {
                     ::buffa::types::put_shared_bytes_field(#field_number, v, buf);
@@ -1772,11 +2012,25 @@ fn scalar_write_to_stmt(
             }),
             _ => {
                 let put_fn = put_field_fn_token(ty);
-                Ok(quote! {
-                    if let Some(v) = self.#ident {
-                        #put_fn(#field_number, v, buf);
-                    }
-                })
+                let extern_match = ctx.lookup_extern_field_path(extern_fqn).map(|_| extern_fqn);
+                if let Some(fqn) = extern_match {
+                    // Extern path: bind `v: &Owned` (the field is non-`Copy`)
+                    // and route through the explicit-trait `AsRef` deref.
+                    let inner_ty = crate::impl_text::extern_inner_ty(ty);
+                    let v_token =
+                        wrap_encode_value(ctx, side, fqn, &inner_ty, quote! { *v }, quote! { v })?;
+                    Ok(quote! {
+                        if let Some(ref v) = self.#ident {
+                            #put_fn(#field_number, #v_token, buf);
+                        }
+                    })
+                } else {
+                    Ok(quote! {
+                        if let Some(v) = self.#ident {
+                            #put_fn(#field_number, v, buf);
+                        }
+                    })
+                }
             }
         };
     }
@@ -1784,14 +2038,29 @@ fn scalar_write_to_stmt(
     // Length-delimited and enum types need different encode calls.
     match ty {
         Type::TYPE_STRING => {
+            let inner_ty = crate::impl_text::extern_inner_ty(ty);
+            let field_ref =
+                wrap_encode_ref(ctx, side, extern_fqn, &inner_ty, quote! { &self.#ident })?;
+            // Brand-aware operand for the implicit-presence default check;
+            // see the matching note in `scalar_compute_size_stmt`. Skip the
+            // wrap when no extern entry applies so the baseline emit stays
+            // byte-identical.
+            let has_brand = ctx
+                .lookup_extern_field_path(extern_fqn)
+                .is_some_and(|entry| side == EmissionSide::Owned || entry.view_path.is_some());
+            let is_empty = if has_brand {
+                quote! { #field_ref.is_empty() }
+            } else {
+                quote! { self.#ident.is_empty() }
+            };
             return Ok(if is_proto2_required {
                 quote! {
-                    ::buffa::types::put_string_field(#field_number, &self.#ident, buf);
+                    ::buffa::types::put_string_field(#field_number, #field_ref, buf);
                 }
             } else {
                 quote! {
-                    if !self.#ident.is_empty() {
-                        ::buffa::types::put_string_field(#field_number, &self.#ident, buf);
+                    if !#is_empty {
+                        ::buffa::types::put_string_field(#field_number, #field_ref, buf);
                     }
                 }
             });
@@ -1852,15 +2121,30 @@ fn scalar_write_to_stmt(
 
     // Numeric scalars: encode by value.
     let put_fn = put_field_fn_token(ty);
+    let val = if ctx.lookup_extern_field_path(extern_fqn).is_some() {
+        let inner_ty = crate::impl_text::extern_inner_ty(ty);
+        wrap_encode_value(
+            ctx,
+            side,
+            extern_fqn,
+            &inner_ty,
+            quote! { self.#ident },
+            quote! { &self.#ident },
+        )?
+    } else {
+        quote! { self.#ident }
+    };
     Ok(if is_proto2_required {
         quote! {
-            #put_fn(#field_number, self.#ident, buf);
+            #put_fn(#field_number, #val, buf);
         }
     } else {
-        let is_non_default = is_non_default_expr(ty, &ident);
+        let is_branded =
+            side == EmissionSide::Owned && ctx.lookup_extern_field_path(extern_fqn).is_some();
+        let is_non_default = is_non_default_expr(ty, &val, is_branded);
         quote! {
             if #is_non_default {
-                #put_fn(#field_number, self.#ident, buf);
+                #put_fn(#field_number, #val, buf);
             }
         }
     })
@@ -1870,8 +2154,12 @@ fn scalar_write_to_stmt(
 ///
 /// Emits `field_number => { wire_check; self.field = Some(decoded_value); }`.
 /// Proto3 optional fields and proto2 optional non-message fields use this path.
+///
+/// `extern_fqn` is the fully-qualified field path (`".Pkg.Msg.field"`) used to
+/// look up an `extern_field_paths` entry; pass `None` to disable extern wrapping.
 #[allow(clippy::too_many_arguments)]
 fn explicit_presence_merge_arm(
+    ctx: &CodeGenContext,
     ident: &Ident,
     field_number: u32,
     ty: Type,
@@ -1880,25 +2168,49 @@ fn explicit_presence_merge_arm(
     bytes_repr: &crate::BytesRepr,
     string_repr: crate::StringRepr,
     preserve_unknown_fields: bool,
-) -> TokenStream {
-    match ty {
-        Type::TYPE_STRING if string_repr.is_default() => quote! {
-            #field_number => {
-                #wire_check
-                ::buffa::types::merge_string(
-                    self.#ident.get_or_insert_with(::buffa::alloc::string::String::new),
-                    buf,
+    extern_fqn: Option<&str>,
+) -> Result<TokenStream, CodeGenError> {
+    let extern_match = extern_fqn.and_then(|fqn| ctx.lookup_extern_field_path(fqn).map(|_| fqn));
+    Ok(match ty {
+        Type::TYPE_STRING => {
+            // The merge_string fast path requires `&mut String`, which a
+            // wrapper `Owned` type cannot expose. When extern is configured,
+            // decode-then-replace via `From<String>`. When not, keep the
+            // existing in-place merge so the unswapped emit is byte-identical.
+            if let Some(fqn) = extern_match {
+                let inner_ty = crate::impl_text::extern_inner_ty(ty);
+                let decoded = ctx.wrap_extern_decode(
+                    fqn,
+                    &inner_ty,
+                    quote! { ::buffa::types::decode_string(buf)? },
                 )?;
+                quote! {
+                    #field_number => {
+                        #wire_check
+                        self.#ident = ::core::option::Option::Some(#decoded);
+                    }
+                }
+            } else if string_repr.is_default() {
+                quote! {
+                    #field_number => {
+                        #wire_check
+                        ::buffa::types::merge_string(
+                            self.#ident.get_or_insert_with(::buffa::alloc::string::String::new),
+                            buf,
+                        )?;
+                    }
+                }
+            } else {
+                quote! {
+                    #field_number => {
+                        #wire_check
+                        self.#ident = ::core::option::Option::Some(
+                            ::buffa::types::decode_string_to(buf)?
+                        );
+                    }
+                }
             }
-        },
-        Type::TYPE_STRING => quote! {
-            #field_number => {
-                #wire_check
-                self.#ident = ::core::option::Option::Some(
-                    ::buffa::types::decode_string_to(buf)?
-                );
-            }
-        },
+        }
         Type::TYPE_BYTES => {
             if bytes_repr.is_default() {
                 quote! {
@@ -1951,14 +2263,21 @@ fn explicit_presence_merge_arm(
         }
         _ => {
             let decode_fn = decode_fn_token(ty);
+            let decoded = match extern_fqn {
+                Some(fqn) => {
+                    let inner_ty = crate::impl_text::extern_inner_ty(ty);
+                    ctx.wrap_extern_decode(fqn, &inner_ty, quote! { #decode_fn(buf)? })?
+                }
+                None => quote! { #decode_fn(buf)? },
+            };
             quote! {
                 #field_number => {
                     #wire_check
-                    self.#ident = ::core::option::Option::Some(#decode_fn(buf)?);
+                    self.#ident = ::core::option::Option::Some(#decoded);
                 }
             }
         }
-    }
+    })
 }
 
 fn scalar_merge_arm(
@@ -1979,12 +2298,15 @@ fn scalar_merge_arm(
     let string_repr = field_string_repr(ctx, proto_fqn, field_name);
     let ident = ctx.field_ident(field_name, field.number.unwrap_or(0));
     let wire_type = wire_type_token(ty);
+    let extern_fqn_string = format!(".{}.{}", proto_fqn, field_name);
+    let extern_fqn = Some(extern_fqn_string.as_str());
 
     let wire_check = wire_type_check(&quote! { tag }, &wire_type);
 
     // Explicit-presence field: assign Some(decoded_value).
     if is_explicit_presence_scalar(field, ty, features) {
-        return Ok(explicit_presence_merge_arm(
+        return explicit_presence_merge_arm(
+            ctx,
             &ident,
             field_number,
             ty,
@@ -1993,7 +2315,8 @@ fn scalar_merge_arm(
             &bytes_repr,
             string_repr,
             preserve_unknown_fields,
-        ));
+            extern_fqn,
+        );
     }
 
     // Length-delimited and enum types need different decode calls.
@@ -2006,6 +2329,23 @@ fn scalar_merge_arm(
     // decode_bytes which always allocate a fresh Vec/String.
     match ty {
         Type::TYPE_STRING => {
+            // The merge_string fast path requires `&mut String`, which a
+            // wrapper `Owned` type cannot expose. When extern is configured,
+            // decode-then-replace via `From<String>`.
+            if ctx.lookup_extern_field_path(&extern_fqn_string).is_some() {
+                let inner_ty = crate::impl_text::extern_inner_ty(ty);
+                let decoded = ctx.wrap_extern_decode(
+                    &extern_fqn_string,
+                    &inner_ty,
+                    quote! { ::buffa::types::decode_string(buf)? },
+                )?;
+                return Ok(quote! {
+                    #field_number => {
+                        #wire_check
+                        self.#ident = #decoded;
+                    }
+                });
+            }
             return Ok(if string_repr.is_default() {
                 quote! {
                     #field_number => {
@@ -2100,10 +2440,17 @@ fn scalar_merge_arm(
 
     // Numeric scalars (proto3 last-wins: plain assignment overwrites any prior value).
     let decode_fn = decode_fn_token(ty);
+    let decoded = match extern_fqn {
+        Some(fqn) => {
+            let inner_ty = crate::impl_text::extern_inner_ty(ty);
+            ctx.wrap_extern_decode(fqn, &inner_ty, quote! { #decode_fn(buf)? })?
+        }
+        None => quote! { #decode_fn(buf)? },
+    };
     Ok(quote! {
         #field_number => {
             #wire_check
-            self.#ident = #decode_fn(buf)?;
+            self.#ident = #decoded;
         }
     })
 }
@@ -2174,11 +2521,18 @@ fn repeated_for_iter(ident: &Ident, repr: &crate::RepeatedRepr) -> TokenStream {
 }
 
 /// Generate the payload-size expression for a packed repeated field.
-/// The expression evaluates to a `u64` at runtime — like all generated size
-/// arithmetic, so a huge field (e.g. 700M `double`s) yields an exact
-/// over-limit value for the entry-point size check instead of wrapping.
-fn repeated_payload_size_expr(ty: Type, ident: &Ident) -> TokenStream {
-    match ty {
+/// The expression evaluates to a `u64` at runtime, preventing size overflow.
+///
+/// `extern_fqn` is the fully-qualified field path for `extern_field_paths`
+/// lookup; `side` selects the owned or view representation.
+fn repeated_payload_size_expr(
+    ctx: &CodeGenContext,
+    ty: Type,
+    ident: &Ident,
+    side: EmissionSide,
+    extern_fqn: &str,
+) -> Result<TokenStream, CodeGenError> {
+    Ok(match ty {
         Type::TYPE_FIXED32 | Type::TYPE_SFIXED32 | Type::TYPE_FLOAT => {
             quote! { self.#ident.len() as u64 * ::buffa::types::FIXED32_ENCODED_LEN as u64 }
         }
@@ -2199,16 +2553,41 @@ fn repeated_payload_size_expr(ty: Type, ident: &Ident) -> TokenStream {
         _ => {
             // Varint-sized numeric scalars (Int32, Int64, Uint32, Uint64, Sint32, Sint64):
             // element size depends on the encoded value, so compute per-element via map.
-            let v = quote! { v };
-            let size_expr = type_encoded_size_expr(ty, &v);
-            quote! { self.#ident.iter().map(|&v| #size_expr).sum::<u64>() }
+            // For extern-typed fields, the loop binding is `&Owned`, not `&Inner`,
+            // so unwrap with an explicit-trait `AsRef` deref before sizing.
+            let has_extern = ctx.lookup_extern_field_path(extern_fqn).is_some();
+            // The unswapped loop destructures `|&v|` to `v: Inner` (Inner: Copy),
+            // so the size expression operates on `v` directly. The swapped loop
+            // binds `|v|` to `&Owned`; the wrap helper deref-projects through
+            // the brand's `AsRef<Inner>` to produce a value-typed expression.
+            let v_token = if has_extern {
+                let inner_ty = crate::impl_text::extern_inner_ty(ty);
+                wrap_encode_value(
+                    ctx,
+                    side,
+                    extern_fqn,
+                    &inner_ty,
+                    quote! { *v },
+                    quote! { v },
+                )?
+            } else {
+                quote! { v }
+            };
+            let size_expr = type_encoded_size_expr(ty, &v_token);
+            if has_extern {
+                quote! { self.#ident.iter().map(|v| #size_expr).sum::<u64>() }
+            } else {
+                quote! { self.#ident.iter().map(|&v| #size_expr).sum::<u64>() }
+            }
         }
-    }
+    })
 }
 
 fn repeated_compute_size_stmt(
     ctx: &CodeGenContext,
     field: &FieldDescriptorProto,
+    side: EmissionSide,
+    proto_fqn: &str,
     features: &ResolvedFeatures,
     repr: &crate::RepeatedRepr,
 ) -> Result<TokenStream, CodeGenError> {
@@ -2220,6 +2599,11 @@ fn repeated_compute_size_stmt(
     let ty = effective_type(ctx, field, features);
     let ident = ctx.field_ident(field_name, field.number.unwrap_or(0));
     let elems = repeated_for_iter(&ident, repr);
+    // `extern_field_paths` applies to both sides. On the owned side
+    // `wrap_encode_ref/value` route through `extern.owned_path`; on the view
+    // side they route through `extern.view_path` (no-op when unset).
+    let extern_fqn = format!(".{proto_fqn}.{field_name}");
+    let extern_fqn: &str = &extern_fqn;
     // LengthDelimited tag (wire type 2): used for packed, message, string, bytes.
     let ld_tag_len = tag_encoded_len(field_number, 2);
     // Per-element tag using the field's own wire type: used for unpacked numerics.
@@ -2276,7 +2660,9 @@ fn repeated_compute_size_stmt(
         }
         let per_elem_size = match ty {
             Type::TYPE_STRING => {
-                quote! { size += #ld_tag_len + ::buffa::types::string_encoded_len(v) as u64; }
+                let inner_ty = crate::impl_text::extern_inner_ty(ty);
+                let v_ref = wrap_encode_ref(ctx, side, extern_fqn, &inner_ty, quote! { v })?;
+                quote! { size += #ld_tag_len + ::buffa::types::string_encoded_len(#v_ref) as u64; }
             }
             Type::TYPE_BYTES => {
                 quote! { size += #ld_tag_len + ::buffa::types::bytes_encoded_len(v) as u64; }
@@ -2285,8 +2671,20 @@ fn repeated_compute_size_stmt(
                 quote! { size += #elem_tag_len + ::buffa::types::int32_encoded_len(v.to_i32()) as u64; }
             }
             _ => {
-                let deref_v = quote! { *v };
-                let size_expr = type_encoded_size_expr(ty, &deref_v);
+                let v_token = if ctx.lookup_extern_field_path(extern_fqn).is_some() {
+                    let inner_ty = crate::impl_text::extern_inner_ty(ty);
+                    wrap_encode_value(
+                        ctx,
+                        side,
+                        extern_fqn,
+                        &inner_ty,
+                        quote! { *v },
+                        quote! { v },
+                    )?
+                } else {
+                    quote! { *v }
+                };
+                let size_expr = type_encoded_size_expr(ty, &v_token);
                 quote! { size += #elem_tag_len + #size_expr; }
             }
         };
@@ -2295,7 +2693,7 @@ fn repeated_compute_size_stmt(
         });
     }
     // Packed: single LengthDelimited tag + varint payload length + elements.
-    let payload_expr = repeated_payload_size_expr(ty, &ident);
+    let payload_expr = repeated_payload_size_expr(ctx, ty, &ident, side, extern_fqn)?;
     Ok(quote! {
         if !self.#ident.is_empty() {
             let payload: u64 = #payload_expr;
@@ -2307,6 +2705,8 @@ fn repeated_compute_size_stmt(
 fn repeated_write_to_stmt(
     ctx: &CodeGenContext,
     field: &FieldDescriptorProto,
+    side: EmissionSide,
+    proto_fqn: &str,
     features: &ResolvedFeatures,
     repr: &crate::RepeatedRepr,
 ) -> Result<TokenStream, CodeGenError> {
@@ -2318,6 +2718,11 @@ fn repeated_write_to_stmt(
     let ty = effective_type(ctx, field, features);
     let ident = ctx.field_ident(field_name, field.number.unwrap_or(0));
     let elems = repeated_for_iter(&ident, repr);
+    // `extern_field_paths` applies to both sides. On the owned side
+    // `wrap_encode_ref/value` route through `extern.owned_path`; on the view
+    // side they route through `extern.view_path` (no-op when unset).
+    let extern_fqn = format!(".{proto_fqn}.{field_name}");
+    let extern_fqn: &str = &extern_fqn;
 
     if ty == Type::TYPE_MESSAGE {
         return Ok(quote! {
@@ -2344,7 +2749,9 @@ fn repeated_write_to_stmt(
         // Unpacked: each element emits its own tag + value.
         let per_elem = match ty {
             Type::TYPE_STRING => {
-                quote! { ::buffa::types::put_string_field(#field_number, v, buf); }
+                let inner_ty = crate::impl_text::extern_inner_ty(ty);
+                let v_ref = wrap_encode_ref(ctx, side, extern_fqn, &inner_ty, quote! { v })?;
+                quote! { ::buffa::types::put_string_field(#field_number, #v_ref, buf); }
             }
             Type::TYPE_BYTES => {
                 quote! { ::buffa::types::put_shared_bytes_field(#field_number, v, buf); }
@@ -2354,7 +2761,20 @@ fn repeated_write_to_stmt(
             }
             _ => {
                 let put_fn = put_field_fn_token(ty);
-                quote! { #put_fn(#field_number, *v, buf); }
+                let v_token = if ctx.lookup_extern_field_path(extern_fqn).is_some() {
+                    let inner_ty = crate::impl_text::extern_inner_ty(ty);
+                    wrap_encode_value(
+                        ctx,
+                        side,
+                        extern_fqn,
+                        &inner_ty,
+                        quote! { *v },
+                        quote! { v },
+                    )?
+                } else {
+                    quote! { *v }
+                };
+                quote! { #put_fn(#field_number, #v_token, buf); }
             }
         };
         return Ok(quote! {
@@ -2364,12 +2784,29 @@ fn repeated_write_to_stmt(
         });
     }
     // Packed.
-    let payload_expr = repeated_payload_size_expr(ty, &ident);
+    let payload_expr = repeated_payload_size_expr(ctx, ty, &ident, side, extern_fqn)?;
     let encode_loop = if ty == Type::TYPE_ENUM {
         quote! { for v in #elems { ::buffa::types::encode_int32(v.to_i32(), buf); } }
     } else {
         let encode_fn = encode_fn_token(ty);
-        quote! { for &v in #elems { #encode_fn(v, buf); } }
+        // For extern-typed packed numerics the loop binds `&Owned`, so unwrap
+        // through the explicit-trait `AsRef` deref. The unswapped path keeps
+        // the existing `for &v in #elems` destructuring (T: Copy) so the
+        // emit is byte-identical when no extern entry matches.
+        if ctx.lookup_extern_field_path(extern_fqn).is_some() {
+            let inner_ty = crate::impl_text::extern_inner_ty(ty);
+            let v_token = wrap_encode_value(
+                ctx,
+                side,
+                extern_fqn,
+                &inner_ty,
+                quote! { *v },
+                quote! { v },
+            )?;
+            quote! { for v in #elems { #encode_fn(#v_token, buf); } }
+        } else {
+            quote! { for &v in #elems { #encode_fn(v, buf); } }
+        }
     };
     Ok(quote! {
         if !self.#ident.is_empty() {
@@ -2407,6 +2844,7 @@ fn repeated_merge_arm(
     } else {
         quote! { use ::buffa::ProtoList as _; }
     };
+    let extern_fqn = format!(".{proto_fqn}.{field_name}");
 
     if ty == Type::TYPE_MESSAGE {
         let wire_check = wire_type_check(
@@ -2446,6 +2884,14 @@ fn repeated_merge_arm(
             &quote! { ::buffa::encoding::WireType::LengthDelimited },
         );
         let decode_expr = match ty {
+            Type::TYPE_STRING if ctx.lookup_extern_field_path(&extern_fqn).is_some() => {
+                let inner_ty = crate::impl_text::extern_inner_ty(ty);
+                ctx.wrap_extern_decode(
+                    &extern_fqn,
+                    &inner_ty,
+                    quote! { ::buffa::types::decode_string(buf)? },
+                )?
+            }
             Type::TYPE_STRING if field_string_repr(ctx, proto_fqn, field_name).is_default() => {
                 quote! { ::buffa::types::decode_string(buf)? }
             }
@@ -2502,7 +2948,10 @@ fn repeated_merge_arm(
         }
     } else {
         let decode_fn = packed_decode_fn_token(ty);
-        quote! { self.#ident.push(#decode_fn(&mut limited)?); }
+        let inner_ty = crate::impl_text::extern_inner_ty(ty);
+        let decoded =
+            ctx.wrap_extern_decode(&extern_fqn, &inner_ty, quote! { #decode_fn(&mut limited)? })?;
+        quote! { self.#ident.push(#decoded); }
     };
     // Unpacked path: decode a single element from the outer buffer.
     let decode_unpacked_elem = if ty == Type::TYPE_ENUM {
@@ -2513,7 +2962,10 @@ fn repeated_merge_arm(
         }
     } else {
         let decode_fn = decode_fn_token(ty);
-        quote! { self.#ident.push(#decode_fn(buf)?); }
+        let inner_ty = crate::impl_text::extern_inner_ty(ty);
+        let decoded =
+            ctx.wrap_extern_decode(&extern_fqn, &inner_ty, quote! { #decode_fn(buf)? })?;
+        quote! { self.#ident.push(#decoded); }
     };
     // Pre-allocation hint for the packed decode loop: avoids repeated
     // reallocation. Fixed-size types get the exact element count; variable-
@@ -2564,7 +3016,7 @@ fn repeated_merge_arm(
     // in one bulk call when the payload is contiguous in the current chunk
     // (always true for slice-backed buffers); fragmented buffers, custom
     // list representations, and enums fall back to the loop.
-    let bulk_call = if !repr.is_default() {
+    let bulk_call = if !repr.is_default() || ctx.lookup_extern_field_path(&extern_fqn).is_some() {
         None
     } else if let Some(extend_fn) = extend_packed_fn_token(ty) {
         Some(quote! { #extend_fn(&buf.chunk()[..len], &mut self.#ident)?; })
@@ -2623,28 +3075,40 @@ fn repeated_merge_arm(
 ///
 /// Emits `EnumIdent::VariantIdent(x) => { size += tag_len + encoded_len; }`.
 fn oneof_size_arm(
+    ctx: &CodeGenContext,
+    side: EmissionSide,
+    variant_field_fqn: &str,
     enum_ident: &TokenStream,
     variant_ident: &Ident,
     tag_len: u64,
     ty: Type,
-) -> TokenStream {
+) -> Result<TokenStream, CodeGenError> {
     match ty {
-        Type::TYPE_STRING => quote! {
-            #enum_ident::#variant_ident(x) => {
-                size += #tag_len + ::buffa::types::string_encoded_len(x) as u64;
-            }
-        },
-        Type::TYPE_BYTES => quote! {
+        Type::TYPE_STRING => {
+            let arg = wrap_encode_ref(
+                ctx,
+                side,
+                variant_field_fqn,
+                &quote! { ::buffa::alloc::string::String },
+                quote! { x },
+            )?;
+            Ok(quote! {
+                #enum_ident::#variant_ident(x) => {
+                    size += #tag_len + ::buffa::types::string_encoded_len(#arg) as u64;
+                }
+            })
+        }
+        Type::TYPE_BYTES => Ok(quote! {
             #enum_ident::#variant_ident(x) => {
                 size += #tag_len + ::buffa::types::bytes_encoded_len(x) as u64;
             }
-        },
-        Type::TYPE_ENUM => quote! {
+        }),
+        Type::TYPE_ENUM => Ok(quote! {
             #enum_ident::#variant_ident(x) => {
                 size += #tag_len + ::buffa::types::int32_encoded_len(x.to_i32()) as u64;
             }
-        },
-        Type::TYPE_MESSAGE => quote! {
+        }),
+        Type::TYPE_MESSAGE => Ok(quote! {
             #enum_ident::#variant_ident(x) => {
                 let __slot = __cache.reserve();
                 let inner = x.compute_size(__cache);
@@ -2653,38 +3117,56 @@ fn oneof_size_arm(
                     + ::buffa::encoding::varint_len(inner as u64) as u64
                     + inner as u64;
             }
-        },
-        Type::TYPE_GROUP => quote! {
+        }),
+        Type::TYPE_GROUP => Ok(quote! {
             #enum_ident::#variant_ident(x) => {
                 let inner = x.compute_size(__cache);
                 size += #tag_len + inner as u64 + #tag_len;
             }
-        },
-        Type::TYPE_FIXED32 | Type::TYPE_SFIXED32 | Type::TYPE_FLOAT => quote! {
+        }),
+        Type::TYPE_FIXED32 | Type::TYPE_SFIXED32 | Type::TYPE_FLOAT => Ok(quote! {
             #enum_ident::#variant_ident(_x) => {
                 size += #tag_len + ::buffa::types::FIXED32_ENCODED_LEN as u64;
             }
-        },
-        Type::TYPE_FIXED64 | Type::TYPE_SFIXED64 | Type::TYPE_DOUBLE => quote! {
+        }),
+        Type::TYPE_FIXED64 | Type::TYPE_SFIXED64 | Type::TYPE_DOUBLE => Ok(quote! {
             #enum_ident::#variant_ident(_x) => {
                 size += #tag_len + ::buffa::types::FIXED64_ENCODED_LEN as u64;
             }
-        },
-        Type::TYPE_BOOL => quote! {
+        }),
+        Type::TYPE_BOOL => Ok(quote! {
             #enum_ident::#variant_ident(_x) => {
                 size += #tag_len + ::buffa::types::BOOL_ENCODED_LEN as u64;
             }
-        },
+        }),
         _ => {
             // Varint scalars (int32/64, uint32/64, sint32/64).
             // The oneof is matched via `if let Some(ref v) = self.field`
             // so the variant binding v: &T must be dereferenced.
-            let deref_v = quote! { *v };
-            let size_expr = type_encoded_size_expr(ty, &deref_v);
-            quote! {
-                #enum_ident::#variant_ident(v) => {
-                    size += #tag_len + #size_expr;
-                }
+            if crate::impl_text::is_extern_eligible_numeric(ty) {
+                let inner = crate::impl_text::extern_inner_ty(ty);
+                let arg = wrap_encode_value(
+                    ctx,
+                    side,
+                    variant_field_fqn,
+                    &inner,
+                    quote! { *v },
+                    quote! { v },
+                )?;
+                let size_expr = type_encoded_size_expr(ty, &arg);
+                Ok(quote! {
+                    #enum_ident::#variant_ident(v) => {
+                        size += #tag_len + #size_expr;
+                    }
+                })
+            } else {
+                let deref_v = quote! { *v };
+                let size_expr = type_encoded_size_expr(ty, &deref_v);
+                Ok(quote! {
+                    #enum_ident::#variant_ident(v) => {
+                        size += #tag_len + #size_expr;
+                    }
+                })
             }
         }
     }
@@ -2693,29 +3175,42 @@ fn oneof_size_arm(
 /// Generate a `write_to` match arm for one oneof variant.
 ///
 /// Emits `EnumIdent::VariantIdent(x) => { Tag::new(...).encode(buf); encode_*(x, buf); }`.
+#[allow(clippy::too_many_arguments)]
 fn oneof_write_arm(
+    ctx: &CodeGenContext,
+    side: EmissionSide,
+    variant_field_fqn: &str,
     enum_ident: &TokenStream,
     variant_ident: &Ident,
     field_number: u32,
     ty: Type,
-) -> TokenStream {
+) -> Result<TokenStream, CodeGenError> {
     match ty {
-        Type::TYPE_STRING => quote! {
-            #enum_ident::#variant_ident(x) => {
-                ::buffa::types::put_string_field(#field_number, x, buf);
-            }
-        },
-        Type::TYPE_BYTES => quote! {
+        Type::TYPE_STRING => {
+            let arg = wrap_encode_ref(
+                ctx,
+                side,
+                variant_field_fqn,
+                &quote! { ::buffa::alloc::string::String },
+                quote! { x },
+            )?;
+            Ok(quote! {
+                #enum_ident::#variant_ident(x) => {
+                    ::buffa::types::put_string_field(#field_number, #arg, buf);
+                }
+            })
+        }
+        Type::TYPE_BYTES => Ok(quote! {
             #enum_ident::#variant_ident(x) => {
                 ::buffa::types::put_shared_bytes_field(#field_number, x, buf);
             }
-        },
-        Type::TYPE_ENUM => quote! {
+        }),
+        Type::TYPE_ENUM => Ok(quote! {
             #enum_ident::#variant_ident(x) => {
                 ::buffa::types::put_int32_field(#field_number, x.to_i32(), buf);
             }
-        },
-        Type::TYPE_MESSAGE => quote! {
+        }),
+        Type::TYPE_MESSAGE => Ok(quote! {
             #enum_ident::#variant_ident(x) => {
                 ::buffa::types::put_len_delimited_header(
                     #field_number,
@@ -2724,21 +3219,34 @@ fn oneof_write_arm(
                 );
                 x.write_to(__cache, buf);
             }
-        },
-        Type::TYPE_GROUP => quote! {
+        }),
+        Type::TYPE_GROUP => Ok(quote! {
             #enum_ident::#variant_ident(x) => {
                 ::buffa::types::put_group_start(#field_number, buf);
                 x.write_to(__cache, buf);
                 ::buffa::types::put_group_end(#field_number, buf);
             }
-        },
+        }),
         _ => {
             let put_fn = put_field_fn_token(ty);
-            quote! {
+            let arg = if crate::impl_text::is_extern_eligible_numeric(ty) {
+                let inner = crate::impl_text::extern_inner_ty(ty);
+                wrap_encode_value(
+                    ctx,
+                    side,
+                    variant_field_fqn,
+                    &inner,
+                    quote! { *x },
+                    quote! { x },
+                )?
+            } else {
+                quote! { *x }
+            };
+            Ok(quote! {
                 #enum_ident::#variant_ident(x) => {
-                    #put_fn(#field_number, *x, buf);
+                    #put_fn(#field_number, #arg, buf);
                 }
-            }
+            })
         }
     }
 }
@@ -2751,6 +3259,8 @@ fn oneof_write_arm(
 /// left unset (matching Java's reference behavior and the singular-field spec).
 #[allow(clippy::too_many_arguments)]
 fn oneof_merge_arm(
+    ctx: &CodeGenContext,
+    variant_field_fqn: &str,
     field_ident: &Ident,
     enum_ident: &TokenStream,
     variant_ident: &Ident,
@@ -2764,7 +3274,7 @@ fn oneof_merge_arm(
     // `Some((msg_ty, ptr_ty))` for a boxed message/group variant with a custom
     // pointer; `None` for the default `Box` or a non-message variant.
     custom_box: Option<&(TokenStream, TokenStream)>,
-) -> TokenStream {
+) -> Result<TokenStream, CodeGenError> {
     let wire_type = wire_type_token(ty);
     let wire_check = wire_type_check(&quote! { tag }, &wire_type);
     // Message/group variants merge into the existing value. When boxed, the
@@ -2789,30 +3299,36 @@ fn oneof_merge_arm(
     };
     match ty {
         Type::TYPE_STRING => {
-            let decoded = if string_repr.is_default() {
+            let decoded = if ctx.lookup_extern_field_path(variant_field_fqn).is_some() {
+                ctx.wrap_extern_decode(
+                    variant_field_fqn,
+                    &quote! { ::buffa::alloc::string::String },
+                    quote! { ::buffa::types::decode_string(buf)? },
+                )?
+            } else if string_repr.is_default() {
                 quote! { ::buffa::types::decode_string(buf)? }
             } else {
                 quote! { ::buffa::types::decode_string_to(buf)? }
             };
-            quote! {
+            Ok(quote! {
                 #field_number => {
                     #wire_check
                     self.#field_ident = ::core::option::Option::Some(
                         #enum_ident::#variant_ident(#decoded)
                     );
                 }
-            }
+            })
         }
         Type::TYPE_BYTES => {
             let decoded = bytes_decode_expr(bytes_repr);
-            quote! {
+            Ok(quote! {
                 #field_number => {
                     #wire_check
                     self.#field_ident = ::core::option::Option::Some(
                         #enum_ident::#variant_ident(#decoded)
                     );
                 }
-            }
+            })
         }
         Type::TYPE_ENUM => {
             let closed = is_closed_enum(features);
@@ -2828,14 +3344,14 @@ fn oneof_merge_arm(
                     },
                     unknown_route,
                 );
-                quote! {
+                Ok(quote! {
                     #field_number => {
                         #wire_check
                         #decode
                     }
-                }
+                })
             } else {
-                quote! {
+                Ok(quote! {
                     #field_number => {
                         #wire_check
                         self.#field_ident = ::core::option::Option::Some(
@@ -2844,10 +3360,10 @@ fn oneof_merge_arm(
                             )
                         );
                     }
-                }
+                })
             }
         }
-        Type::TYPE_MESSAGE => quote! {
+        Type::TYPE_MESSAGE => Ok(quote! {
             #field_number => {
                 #wire_check
                 // Proto3 merge semantics: if this oneof variant is already
@@ -2864,8 +3380,8 @@ fn oneof_merge_arm(
                     );
                 }
             }
-        },
-        Type::TYPE_GROUP => quote! {
+        }),
+        Type::TYPE_GROUP => Ok(quote! {
             #field_number => {
                 #wire_check
                 if let ::core::option::Option::Some(
@@ -2880,17 +3396,23 @@ fn oneof_merge_arm(
                     );
                 }
             }
-        },
+        }),
         _ => {
             let decode_fn = decode_fn_token(ty);
-            quote! {
+            let decoded = if crate::impl_text::is_extern_eligible_numeric(ty) {
+                let inner = crate::impl_text::extern_inner_ty(ty);
+                ctx.wrap_extern_decode(variant_field_fqn, &inner, quote! { #decode_fn(buf)? })?
+            } else {
+                quote! { #decode_fn(buf)? }
+            };
+            Ok(quote! {
                 #field_number => {
                     #wire_check
                     self.#field_ident = ::core::option::Option::Some(
-                        #enum_ident::#variant_ident(#decode_fn(buf)?)
+                        #enum_ident::#variant_ident(#decoded)
                     );
                 }
-            }
+            })
         }
     }
 }
@@ -2929,13 +3451,26 @@ fn generate_oneof_impls(
         let variant_ident = crate::oneof::oneof_variant_ident(field_name);
         let tag_len = tag_encoded_len(field_number, wire_type_byte(ty));
 
-        size_arms.push(oneof_size_arm(&qualified_enum, &variant_ident, tag_len, ty));
+        let variant_field_fqn = format!(".{proto_fqn}.{field_name}");
+
+        size_arms.push(oneof_size_arm(
+            ctx,
+            EmissionSide::Owned,
+            &variant_field_fqn,
+            &qualified_enum,
+            &variant_ident,
+            tag_len,
+            ty,
+        )?);
         write_arms.push(oneof_write_arm(
+            ctx,
+            EmissionSide::Owned,
+            &variant_field_fqn,
             &qualified_enum,
             &variant_ident,
             field_number,
             ty,
-        ));
+        )?);
         let field_features = crate::features::resolve_field(ctx, field, features);
         let bytes_repr = field_bytes_repr(ctx, proto_fqn, field_name);
         let string_repr = field_string_repr(ctx, proto_fqn, field_name);
@@ -2960,6 +3495,8 @@ fn generate_oneof_impls(
             None
         };
         merge_arm_list.push(oneof_merge_arm(
+            ctx,
+            &variant_field_fqn,
             &field_ident,
             &qualified_enum,
             &variant_ident,
@@ -2971,7 +3508,7 @@ fn generate_oneof_impls(
             string_repr,
             boxed,
             custom_box.as_ref(),
-        ));
+        )?);
     }
 
     let compute_stmt = quote! {

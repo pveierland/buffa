@@ -207,6 +207,16 @@ pub(crate) fn table_fields<'a>(
         }
         let ty = effective_type(ctx, f, features);
         let field_fqn = format!("{fqn}.{name}");
+        // The table interpreter operates on primitive field layouts. Brands
+        // have no representation guarantee, so use their generated codec.
+        if (ty == Type::TYPE_STRING || crate::impl_text::is_extern_eligible_numeric(ty))
+            && ctx.lookup_extern_field_path(&field_fqn).is_some()
+        {
+            return Err(ineligible(
+                "has a field with an extern_field_paths brand",
+                format!("field `{name}` has an extern_field_paths brand"),
+            ));
+        }
         let repeated = f.label.unwrap_or_default() == Label::LABEL_REPEATED;
         let custom = match ty {
             Type::TYPE_STRING => !ctx.string_repr(&field_fqn).is_default(),

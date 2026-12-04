@@ -321,6 +321,8 @@ struct VariantInfo {
     /// Custom attributes matched via `CodeGenConfig::field_attributes` on the
     /// variant's fully-qualified path (`{oneof_fqn}.{variant_proto_name}`).
     custom_attrs: TokenStream,
+    /// Branded scalar payload; JSON operates on its underlying wire value.
+    is_extern: bool,
     /// Owned bytes representation for a `bytes` variant (default `Vec<u8>`).
     /// Drives both the variant type and the `arbitrary` shim selection.
     bytes_repr: crate::BytesRepr,
@@ -371,6 +373,10 @@ fn collect_variant_info(
             let json_name = field.json_name.as_deref().unwrap_or(proto_name).to_string();
             let variant_ident = oneof_variant_ident(proto_name);
             let field_type = crate::impl_message::effective_type(ctx, field, features);
+
+            let variant_field_fqn = format!(".{proto_fqn}.{proto_name}");
+            let extern_entry = ctx.lookup_extern_field_path(&variant_field_fqn);
+
             // bytes_fields config override: scalar_or_message_type_nested goes
             // through scalar_rust_type which hardcodes Vec<u8> for TYPE_BYTES.
             // Encode/size/JSON-serialize all take &[u8] so Bytes deref-coerces
@@ -393,7 +399,15 @@ fn collect_variant_info(
             } else {
                 crate::StringRepr::String
             };
-            let rust_type = if field_type == Type::TYPE_BYTES && !bytes_repr.is_default() {
+            let extern_entry = extern_entry.filter(|_| {
+                field_type == Type::TYPE_STRING
+                    || crate::impl_text::is_extern_eligible_numeric(field_type)
+            });
+            let rust_type = if let Some(entry) = extern_entry {
+                let owned_ty: syn::Type = syn::parse_str(&entry.owned_path)
+                    .map_err(|_| CodeGenError::InvalidTypePath(entry.owned_path.clone()))?;
+                quote! { #owned_ty }
+            } else if field_type == Type::TYPE_BYTES && !bytes_repr.is_default() {
                 bytes_repr.type_path(resolver, ctx, nesting + 3)?
             } else if field_type == Type::TYPE_STRING && !string_repr.is_default() {
                 string_repr.type_path(resolver, ctx, nesting + 3)?
@@ -407,6 +421,7 @@ fn collect_variant_info(
                     resolver,
                 )?
             };
+
             let variant_fqn = format!("{proto_fqn}.{oneof_name}.{proto_name}");
             let custom_attrs =
                 CodeGenContext::matching_attributes(&ctx.config.field_attributes, &variant_fqn)?;
@@ -440,6 +455,7 @@ fn collect_variant_info(
                 is_boxed,
                 is_null_value: is_null_value_field(field),
                 custom_attrs,
+                is_extern: extern_entry.is_some(),
                 bytes_repr,
                 string_repr,
                 pointer_repr: ctx.pointer_repr(&dotted_fqn),
@@ -715,23 +731,67 @@ pub fn generate_oneof_enum(
 
 // ── Serde impl generation ────────────────────────────────────────────────────
 
-/// Return the path to the serde helper `serialize` function for a field type,
+/// Return the path to the serde helper module for a field type,
 /// or `None` if the type uses default serde serialization.
-pub(crate) fn serde_helper_path(field_type: Type) -> Option<TokenStream> {
+///
+/// Branded payloads deserialize through `*_extern` helpers using `From<Inner>`;
+/// serialization unwraps them through `AsRef<Inner>` before using the normal
+/// protobuf JSON adapter. Strings need the extern helper only for brands.
+pub(crate) fn serde_helper_path_with_extern(
+    field_type: Type,
+    is_extern: bool,
+) -> Option<TokenStream> {
     match field_type {
-        Type::TYPE_INT32 | Type::TYPE_SINT32 | Type::TYPE_SFIXED32 => {
-            Some(quote! { ::buffa::json_helpers::int32 })
+        Type::TYPE_STRING => {
+            is_extern.then(|| quote! { ::buffa::json_helpers::proto_string_extern })
         }
-        Type::TYPE_UINT32 | Type::TYPE_FIXED32 => Some(quote! { ::buffa::json_helpers::uint32 }),
-        Type::TYPE_INT64 | Type::TYPE_SINT64 | Type::TYPE_SFIXED64 => {
-            Some(quote! { ::buffa::json_helpers::int64 })
+        Type::TYPE_INT32 | Type::TYPE_SINT32 | Type::TYPE_SFIXED32 => Some(if is_extern {
+            quote! { ::buffa::json_helpers::int32_extern }
+        } else {
+            quote! { ::buffa::json_helpers::int32 }
+        }),
+        Type::TYPE_UINT32 | Type::TYPE_FIXED32 => Some(if is_extern {
+            quote! { ::buffa::json_helpers::uint32_extern }
+        } else {
+            quote! { ::buffa::json_helpers::uint32 }
+        }),
+        Type::TYPE_INT64 | Type::TYPE_SINT64 | Type::TYPE_SFIXED64 => Some(if is_extern {
+            quote! { ::buffa::json_helpers::int64_extern }
+        } else {
+            quote! { ::buffa::json_helpers::int64 }
+        }),
+        Type::TYPE_UINT64 | Type::TYPE_FIXED64 => Some(if is_extern {
+            quote! { ::buffa::json_helpers::uint64_extern }
+        } else {
+            quote! { ::buffa::json_helpers::uint64 }
+        }),
+        Type::TYPE_FLOAT => Some(if is_extern {
+            quote! { ::buffa::json_helpers::float_extern }
+        } else {
+            quote! { ::buffa::json_helpers::float }
+        }),
+        Type::TYPE_DOUBLE => Some(if is_extern {
+            quote! { ::buffa::json_helpers::double_extern }
+        } else {
+            quote! { ::buffa::json_helpers::double }
+        }),
+        // bytes has only one shim; extern entries on TYPE_BYTES are rejected
+        // at validation time anyway, so `is_extern` cannot reach this arm
+        // for a real extern entry.
+        Type::TYPE_BYTES => {
+            debug_assert!(
+                !is_extern,
+                "extern entries on TYPE_BYTES must be rejected by the validator",
+            );
+            Some(quote! { ::buffa::json_helpers::bytes })
         }
-        Type::TYPE_UINT64 | Type::TYPE_FIXED64 => Some(quote! { ::buffa::json_helpers::uint64 }),
-        Type::TYPE_FLOAT => Some(quote! { ::buffa::json_helpers::float }),
-        Type::TYPE_DOUBLE => Some(quote! { ::buffa::json_helpers::double }),
-        Type::TYPE_BYTES => Some(quote! { ::buffa::json_helpers::bytes }),
         _ => None,
     }
+}
+
+/// Protobuf JSON helper for an unbranded scalar.
+pub(crate) fn serde_helper_path(field_type: Type) -> Option<TokenStream> {
+    serde_helper_path_with_extern(field_type, false)
 }
 
 fn generate_oneof_serialize(
@@ -777,6 +837,20 @@ fn generate_oneof_serialize(
                 quote! {
                     Self::#ident(v) => {
                         map.serialize_entry(#json_name, &**v)?;
+                    }
+                }
+            } else if v.is_extern {
+                let owned_ty = &v.rust_type;
+                let inner_ty = crate::impl_text::extern_inner_ty(v.field_type);
+                let value = quote! { <#owned_ty as ::core::convert::AsRef<#inner_ty>>::as_ref(v) };
+                let value = if v.field_type == Type::TYPE_STRING {
+                    value
+                } else {
+                    quote! { &::buffa::json_helpers::ProtoJson(#value) }
+                };
+                quote! {
+                    Self::#ident(v) => {
+                        map.serialize_entry(#json_name, #value)?;
                     }
                 }
             } else if serde_helper_path(v.field_type).is_some() {
@@ -837,6 +911,10 @@ pub(crate) struct OneofVariantDeserInput<'a> {
     pub result_var: &'a Ident,
     /// The proto name of the oneof, for error messages.
     pub oneof_name: &'a str,
+    /// `true` if the variant has an `extern_field_paths` match. Routes the
+    /// JSON deserialize through the `*_extern` shim so the generic
+    /// `T: From<Inner>` infers as the brand type.
+    pub is_extern: bool,
 }
 
 impl OneofVariantDeserInput<'_> {
@@ -879,6 +957,7 @@ pub(crate) fn oneof_variant_deser_arm(
         enum_ident,
         result_var,
         oneof_name,
+        is_extern,
         ..
     } = input;
     let dup_err_msg = format!("multiple oneof fields set for '{oneof_name}'");
@@ -906,7 +985,7 @@ pub(crate) fn oneof_variant_deser_arm(
         };
         (deser, set)
     } else {
-        let deser = if let Some(helper) = serde_helper_path(*field_type) {
+        let deser = if let Some(helper) = serde_helper_path_with_extern(*field_type, *is_extern) {
             // For bytes: json_helpers::bytes::deserialize is generic over
             // T: From<Vec<u8>>; the `-> Result<#variant_type, _>` return
             // type pins T to either Vec<u8> (default) or bytes::Bytes

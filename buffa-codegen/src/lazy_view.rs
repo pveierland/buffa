@@ -146,6 +146,7 @@ pub(crate) fn generate_lazy_view_with_nesting(
     let view_encode_methods = crate::impl_message::build_view_encode_methods(
         ctx,
         msg,
+        proto_fqn,
         preserve_unknown_fields,
         features,
         &oneof_idents,
@@ -848,7 +849,7 @@ fn build_lazy_to_owned_fields(
                 }
             }
         } else if is_repeated {
-            repeated_to_owned(scope, ty, &ident, name)
+            repeated_to_owned(scope, ty, &ident, name)?
         } else {
             singular_to_owned(scope, field, ty, &ident, name)?
         };
@@ -885,7 +886,7 @@ fn build_lazy_to_owned_fields(
                     .ok_or(CodeGenError::MissingField("field.name"))?;
                 let variant = crate::oneof::oneof_variant_ident(fname);
                 let ty = effective_type(ctx, f, features);
-                let conv = oneof_variant_to_owned(scope, ty, oneof_name, fname);
+                let conv = oneof_variant_to_owned(scope, ty, oneof_name, fname)?;
                 Ok(quote! {
                     #view_enum::#variant(v) => #owned_enum::#variant(#conv),
                 })

@@ -55,6 +55,7 @@ mod debug_redact;
 mod deprecation;
 mod element_memory_limit;
 mod excluded_refs;
+mod extern_field_paths;
 mod feature_gating;
 mod field_rule_warnings;
 mod generation;

@@ -1393,7 +1393,12 @@ fn custom_deser_regular_field(
     field: &crate::generated::descriptor::FieldDescriptorProto,
     resolver: &crate::imports::ImportResolver,
 ) -> Result<CustomDeserField, CodeGenError> {
-    let MessageScope { ctx, features, .. } = scope;
+    let MessageScope {
+        ctx,
+        proto_fqn,
+        features,
+        ..
+    } = scope;
     let field_name = field
         .name
         .as_deref()
@@ -1411,10 +1416,15 @@ fn custom_deser_regular_field(
     let rust_type = &info.rust_type;
 
     let field_features = crate::features::resolve_field(ctx, field, features);
+    // FQN format matches `classify_field` (`.{proto_fqn}.{field_name}`)
+    // so the same `extern_field_paths` entries match here.
+    let field_fqn = format!(".{proto_fqn}.{field_name}");
+    let is_extern = ctx.lookup_extern_field_path(&field_fqn).is_some();
     let (with_module, null_deser) = field_deser_modules(
         crate::impl_message::effective_type(ctx, field, features),
         &info,
         &field_features,
+        is_extern,
     );
 
     // Deserialization expression for the field value.
@@ -1525,13 +1535,25 @@ fn custom_deser_oneof_group(
         } else {
             crate::BytesRepr::Vec
         };
+        let extern_entry = ctx
+            .lookup_extern_field_path(&format!(".{proto_fqn}.{proto_name}"))
+            .filter(|_| {
+                field_type == Type::TYPE_STRING
+                    || crate::impl_text::is_extern_eligible_numeric(field_type)
+            });
         let variant_type = if field_type == Type::TYPE_BYTES && !variant_bytes_repr.is_default() {
             variant_bytes_repr.type_path(resolver, ctx, nesting)?
+        } else if let Some(entry) = extern_entry {
+            let owned_ty: syn::Type = syn::parse_str(&entry.owned_path)
+                .map_err(|_| CodeGenError::InvalidTypePath(entry.owned_path.clone()))?;
+            quote! { #owned_ty }
         } else if field_type == Type::TYPE_STRING && !variant_string_repr.is_default() {
             variant_string_repr.type_path(resolver, ctx, nesting)?
         } else {
             scalar_or_message_type_nested(ctx, field, current_package, nesting, features, resolver)?
         };
+
+        let is_extern = extern_entry.is_some();
 
         let qualified_enum: TokenStream = quote! { #oneof_prefix #enum_ident };
         let variant_fqn = format!(".{proto_fqn}.{oneof_name}.{proto_name}");
@@ -1548,6 +1570,7 @@ fn custom_deser_oneof_group(
             enum_ident: &qualified_enum,
             result_var: &var_ident,
             oneof_name,
+            is_extern,
         };
         accepted_keys.extend(deser_input.accepted_keys());
         arms.push(crate::oneof::oneof_variant_deser_arm(&deser_input)?);
@@ -1712,6 +1735,30 @@ pub(crate) fn classify_field(
         crate::BytesRepr::Vec
     };
 
+    let extern_field = if !is_map
+        && !is_real_oneof_member(field)
+        && (field_type == Type::TYPE_STRING
+            || crate::impl_text::is_extern_eligible_numeric(field_type))
+    {
+        ctx.lookup_extern_field_path(&field_fqn)
+    } else {
+        None
+    };
+
+    // Helper: apply the extern swap to a singular scalar element type.
+    // Only invoked from arms that already represent scalars (string and
+    // numeric); message, group, enum, and bytes paths bypass this helper.
+    // Returns a Result so a malformed user-supplied `owned_path` surfaces
+    // as a CodeGenError rather than silently falling back to the scalar.
+    let apply_extern_singular = |scalar: TokenStream| -> Result<TokenStream, CodeGenError> {
+        match extern_field {
+            Some(entry) => syn::parse_str::<syn::Type>(&entry.owned_path)
+                .map(|ty| quote! { #ty })
+                .map_err(|_| CodeGenError::InvalidTypePath(entry.owned_path.clone())),
+            None => Ok(scalar),
+        }
+    };
+
     // For `map<K, bytes>`, the outer field type is MESSAGE (synthetic entry),
     // so `bytes_repr` is `Vec`; the value representation is decided by the shared
     // `map_value_bytes_repr` (also used by the binary/text decoders and the
@@ -1742,7 +1789,12 @@ pub(crate) fn classify_field(
     } else {
         crate::StringRepr::String
     };
-    let string_type = || string_repr.type_path(resolver, ctx, nesting);
+    let string_type = || match extern_field {
+        Some(entry) => syn::parse_str::<syn::Type>(&entry.owned_path)
+            .map(|ty| quote! { #ty })
+            .map_err(|_| CodeGenError::InvalidTypePath(entry.owned_path.clone())),
+        None => string_repr.type_path(resolver, ctx, nesting),
+    };
 
     // String representation for a map field's `string` slots (key and/or value).
     // The outer map field's `field_type` is MESSAGE (synthetic entry), so the
@@ -1808,7 +1860,25 @@ pub(crate) fn classify_field(
         } else if field_type == Type::TYPE_STRING {
             string_type()?
         } else {
-            scalar_or_message_type_nested(ctx, field, current_package, nesting, features, resolver)?
+            let scalar = scalar_or_message_type_nested(
+                ctx,
+                field,
+                current_package,
+                nesting,
+                features,
+                resolver,
+            )?;
+            // Only swap when the element is a true scalar — message/group/enum
+            // element types are out of scope for extern_field_paths and are
+            // rejected upstream (Tasks 9–11).
+            if matches!(
+                field_type,
+                Type::TYPE_MESSAGE | Type::TYPE_GROUP | Type::TYPE_ENUM
+            ) {
+                scalar
+            } else {
+                apply_extern_singular(scalar)?
+            }
         };
         repeated_repr.type_path(&elem, resolver, ctx, nesting)?
     } else if field_type == Type::TYPE_MESSAGE || field_type == Type::TYPE_GROUP {
@@ -1823,7 +1893,7 @@ pub(crate) fn classify_field(
         } else if field_type == Type::TYPE_STRING {
             string_type()?
         } else {
-            scalar_rust_type(field_type, resolver, ctx, nesting)?
+            apply_extern_singular(scalar_rust_type(field_type, resolver, ctx, nesting)?)?
         };
         inner_opt_type = Some(inner.clone());
         {
@@ -1837,7 +1907,7 @@ pub(crate) fn classify_field(
     } else if field_type == Type::TYPE_STRING {
         string_type()?
     } else {
-        scalar_rust_type(field_type, resolver, ctx, nesting)?
+        apply_extern_singular(scalar_rust_type(field_type, resolver, ctx, nesting)?)?
     };
 
     // Self-referential struct fields (e.g. DescriptorProto.nested_type) can
@@ -2041,7 +2111,7 @@ fn generate_field(
         &ctx.type_map,
     );
     let serde_attr = if ctx.config.generate_json {
-        serde_field_attr(ctx, field, field_name, &info, features)
+        serde_field_attr(ctx, field, proto_fqn, field_name, &info, features)
     } else {
         quote! {}
     };
@@ -2567,7 +2637,7 @@ pub(crate) fn is_closed_enum(features: &ResolvedFeatures) -> bool {
     features.enum_type == crate::features::EnumType::Closed
 }
 
-fn scalar_rust_type(
+pub(crate) fn scalar_rust_type(
     t: Type,
     resolver: &crate::imports::ImportResolver,
     ctx: &CodeGenContext,
@@ -2596,19 +2666,27 @@ fn scalar_rust_type(
 /// non-oneof field.  Shared between `serde_field_attr` (for derive-based
 /// deserialization) and `generate_custom_deserialize` (for hand-generated
 /// Deserialize impls on messages with oneofs).
+///
+/// `is_extern`, when true, indicates the field has an `extern_field_paths`
+/// entry, so the brand-aware shim variant should be selected. The brand
+/// type itself is NOT embedded in the returned path — serde-derive's
+/// expansion infers it from the field type. Repeated numeric brands also use
+/// shims; repeated strings retain serde's element contract. Map paths stay
+/// vanilla because extern paths do not apply to map entries.
 fn field_deser_modules(
     field_type: Type,
     info: &FieldInfo,
     features: &ResolvedFeatures,
+    is_extern: bool,
 ) -> (Option<&'static str>, Option<&'static str>) {
     let with_module = if info.is_map {
         map_serde_module(info)
     } else if info.is_repeated {
-        repeated_serde_module(field_type, info, features)
+        repeated_serde_module(field_type, info, features, is_extern)
     } else if info.is_optional {
-        optional_serde_module(field_type, features)
+        optional_serde_module(field_type, features, is_extern)
     } else {
-        singular_serde_module(field_type, features)
+        singular_serde_module(field_type, features, is_extern)
     };
 
     let null_deser = if with_module.is_none() && (info.is_repeated || info.is_map) {
@@ -2748,7 +2826,30 @@ fn repeated_serde_module(
     field_type: Type,
     info: &FieldInfo,
     features: &ResolvedFeatures,
+    is_extern: bool,
 ) -> Option<&'static str> {
+    if is_extern {
+        let module = match field_type {
+            Type::TYPE_INT32 | Type::TYPE_SINT32 | Type::TYPE_SFIXED32 => {
+                Some("::buffa::json_helpers::repeated_int32_extern")
+            }
+            Type::TYPE_UINT32 | Type::TYPE_FIXED32 => {
+                Some("::buffa::json_helpers::repeated_uint32_extern")
+            }
+            Type::TYPE_INT64 | Type::TYPE_SINT64 | Type::TYPE_SFIXED64 => {
+                Some("::buffa::json_helpers::repeated_int64_extern")
+            }
+            Type::TYPE_UINT64 | Type::TYPE_FIXED64 => {
+                Some("::buffa::json_helpers::repeated_uint64_extern")
+            }
+            Type::TYPE_FLOAT => Some("::buffa::json_helpers::repeated_float_extern"),
+            Type::TYPE_DOUBLE => Some("::buffa::json_helpers::repeated_double_extern"),
+            _ => None,
+        };
+        if module.is_some() {
+            return module;
+        }
+    }
     match field_type {
         // Enums need ignore_unknown_enum_values filtering.
         Type::TYPE_ENUM => Some(if is_closed_enum(features) {
@@ -2771,43 +2872,115 @@ fn repeated_serde_module(
 }
 
 /// Serde module for explicit-presence (optional) fields.
-fn optional_serde_module(field_type: Type, features: &ResolvedFeatures) -> Option<&'static str> {
+///
+/// `is_extern`, when true, selects the brand-aware `opt_*_extern` shim so
+/// the brand stays invisible to serde — without it, the parent's derive
+/// would fall back to `<Option<Brand> as Serialize/Deserialize>` and force
+/// a `Brand: Serialize + Deserialize` bound the contract does not require.
+fn optional_serde_module(
+    field_type: Type,
+    features: &ResolvedFeatures,
+    is_extern: bool,
+) -> Option<&'static str> {
     match field_type {
-        Type::TYPE_INT32 | Type::TYPE_SINT32 | Type::TYPE_SFIXED32 => {
-            Some("::buffa::json_helpers::opt_int32")
-        }
-        Type::TYPE_UINT32 | Type::TYPE_FIXED32 => Some("::buffa::json_helpers::opt_uint32"),
-        Type::TYPE_INT64 | Type::TYPE_SINT64 | Type::TYPE_SFIXED64 => {
-            Some("::buffa::json_helpers::opt_int64")
-        }
-        Type::TYPE_UINT64 | Type::TYPE_FIXED64 => Some("::buffa::json_helpers::opt_uint64"),
-        Type::TYPE_FLOAT => Some("::buffa::json_helpers::opt_float"),
-        Type::TYPE_DOUBLE => Some("::buffa::json_helpers::opt_double"),
+        Type::TYPE_INT32 | Type::TYPE_SINT32 | Type::TYPE_SFIXED32 => Some(if is_extern {
+            "::buffa::json_helpers::opt_int32_extern"
+        } else {
+            "::buffa::json_helpers::opt_int32"
+        }),
+        Type::TYPE_UINT32 | Type::TYPE_FIXED32 => Some(if is_extern {
+            "::buffa::json_helpers::opt_uint32_extern"
+        } else {
+            "::buffa::json_helpers::opt_uint32"
+        }),
+        Type::TYPE_INT64 | Type::TYPE_SINT64 | Type::TYPE_SFIXED64 => Some(if is_extern {
+            "::buffa::json_helpers::opt_int64_extern"
+        } else {
+            "::buffa::json_helpers::opt_int64"
+        }),
+        Type::TYPE_UINT64 | Type::TYPE_FIXED64 => Some(if is_extern {
+            "::buffa::json_helpers::opt_uint64_extern"
+        } else {
+            "::buffa::json_helpers::opt_uint64"
+        }),
+        Type::TYPE_FLOAT => Some(if is_extern {
+            "::buffa::json_helpers::opt_float_extern"
+        } else {
+            "::buffa::json_helpers::opt_float"
+        }),
+        Type::TYPE_DOUBLE => Some(if is_extern {
+            "::buffa::json_helpers::opt_double_extern"
+        } else {
+            "::buffa::json_helpers::opt_double"
+        }),
         Type::TYPE_BYTES => Some("::buffa::json_helpers::opt_bytes"),
         Type::TYPE_ENUM => Some(if is_closed_enum(features) {
             "::buffa::json_helpers::opt_closed_enum"
         } else {
             "::buffa::json_helpers::opt_enum"
         }),
+        // Explicit-presence string: extern fields go through the brand-aware
+        // shim so the brand stays invisible to serde (no Serialize /
+        // Deserialize impls required). Non-extern stays on serde derive's
+        // native `Option<String>: Serialize/Deserialize`.
+        Type::TYPE_STRING => {
+            if is_extern {
+                Some("::buffa::json_helpers::opt_string_extern")
+            } else {
+                None
+            }
+        }
         _ => None,
     }
 }
 
 /// Serde module for singular (non-optional, non-repeated) fields.
-fn singular_serde_module(field_type: Type, features: &ResolvedFeatures) -> Option<&'static str> {
+///
+/// `is_extern`, when true, selects the brand-aware `*_extern` shim so the
+/// brand type stays invisible to serde. BYTES, BOOL, and ENUM stay vanilla
+/// (extern_field_paths is validator-rejected on these).
+fn singular_serde_module(
+    field_type: Type,
+    features: &ResolvedFeatures,
+    is_extern: bool,
+) -> Option<&'static str> {
     match field_type {
         Type::TYPE_BOOL => Some("::buffa::json_helpers::proto_bool"),
-        Type::TYPE_STRING => Some("::buffa::json_helpers::proto_string"),
-        Type::TYPE_INT32 | Type::TYPE_SINT32 | Type::TYPE_SFIXED32 => {
-            Some("::buffa::json_helpers::int32")
-        }
-        Type::TYPE_UINT32 | Type::TYPE_FIXED32 => Some("::buffa::json_helpers::uint32"),
-        Type::TYPE_INT64 | Type::TYPE_SINT64 | Type::TYPE_SFIXED64 => {
-            Some("::buffa::json_helpers::int64")
-        }
-        Type::TYPE_UINT64 | Type::TYPE_FIXED64 => Some("::buffa::json_helpers::uint64"),
-        Type::TYPE_FLOAT => Some("::buffa::json_helpers::float"),
-        Type::TYPE_DOUBLE => Some("::buffa::json_helpers::double"),
+        Type::TYPE_STRING => Some(if is_extern {
+            "::buffa::json_helpers::proto_string_extern"
+        } else {
+            "::buffa::json_helpers::proto_string"
+        }),
+        Type::TYPE_INT32 | Type::TYPE_SINT32 | Type::TYPE_SFIXED32 => Some(if is_extern {
+            "::buffa::json_helpers::int32_extern"
+        } else {
+            "::buffa::json_helpers::int32"
+        }),
+        Type::TYPE_UINT32 | Type::TYPE_FIXED32 => Some(if is_extern {
+            "::buffa::json_helpers::uint32_extern"
+        } else {
+            "::buffa::json_helpers::uint32"
+        }),
+        Type::TYPE_INT64 | Type::TYPE_SINT64 | Type::TYPE_SFIXED64 => Some(if is_extern {
+            "::buffa::json_helpers::int64_extern"
+        } else {
+            "::buffa::json_helpers::int64"
+        }),
+        Type::TYPE_UINT64 | Type::TYPE_FIXED64 => Some(if is_extern {
+            "::buffa::json_helpers::uint64_extern"
+        } else {
+            "::buffa::json_helpers::uint64"
+        }),
+        Type::TYPE_FLOAT => Some(if is_extern {
+            "::buffa::json_helpers::float_extern"
+        } else {
+            "::buffa::json_helpers::float"
+        }),
+        Type::TYPE_DOUBLE => Some(if is_extern {
+            "::buffa::json_helpers::double_extern"
+        } else {
+            "::buffa::json_helpers::double"
+        }),
         Type::TYPE_BYTES => Some("::buffa::json_helpers::bytes"),
         Type::TYPE_ENUM => Some(if is_closed_enum(features) {
             "::buffa::json_helpers::closed_enum"
@@ -2819,10 +2992,17 @@ fn singular_serde_module(field_type: Type, features: &ResolvedFeatures) -> Optio
 }
 
 /// Determine the `skip_serializing_if` predicate for a field.
+///
+/// `is_extern`, when true, selects the brand-aware `*_extern` predicate
+/// variant so the predicate operates on the externalized brand type.
+/// Repeated, map, and optional wrappers stay vanilla — extern entries on
+/// map fields are validator-rejected and the wrapper checks operate on
+/// the wrapper, not the inner value.
 fn skip_serializing_predicate(
     field_type: Type,
     info: &FieldInfo,
     features: &ResolvedFeatures,
+    is_extern: bool,
 ) -> Option<&'static str> {
     if info.is_required {
         // Proto2 required fields must always be present in JSON, even at
@@ -2844,16 +3024,20 @@ fn skip_serializing_predicate(
     } else if info.is_optional {
         Some("::core::option::Option::is_none")
     } else {
-        Some(singular_skip_predicate(field_type, features))
+        Some(singular_skip_predicate(field_type, features, is_extern))
     }
 }
 
 /// Determine the `skip_serializing_if` predicate for a singular field.
 ///
-/// Every singular type has a default-value predicate, so this always
-/// returns one — the caller [`skip_serializing_predicate`] supplies the
-/// `None` cases (required/repeated/map/optional fields).
-fn singular_skip_predicate(field_type: Type, features: &ResolvedFeatures) -> &'static str {
+/// `is_extern`, when true, selects the brand-aware `*_extern` predicate
+/// variant for STRING and numeric types. ENUM, BOOL, BYTES, MESSAGE, and
+/// GROUP stay vanilla (extern_field_paths is validator-rejected on these).
+fn singular_skip_predicate(
+    field_type: Type,
+    features: &ResolvedFeatures,
+    is_extern: bool,
+) -> &'static str {
     match field_type {
         Type::TYPE_MESSAGE | Type::TYPE_GROUP => {
             "::buffa::json_helpers::skip_if::is_unset_message_field"
@@ -2866,17 +3050,55 @@ fn singular_skip_predicate(field_type: Type, features: &ResolvedFeatures) -> &'s
             }
         }
         Type::TYPE_INT64 | Type::TYPE_SINT64 | Type::TYPE_SFIXED64 => {
-            "::buffa::json_helpers::skip_if::is_zero_i64"
+            if is_extern {
+                "::buffa::json_helpers::skip_if::is_zero_i64_extern"
+            } else {
+                "::buffa::json_helpers::skip_if::is_zero_i64"
+            }
         }
-        Type::TYPE_UINT64 | Type::TYPE_FIXED64 => "::buffa::json_helpers::skip_if::is_zero_u64",
+        Type::TYPE_UINT64 | Type::TYPE_FIXED64 => {
+            if is_extern {
+                "::buffa::json_helpers::skip_if::is_zero_u64_extern"
+            } else {
+                "::buffa::json_helpers::skip_if::is_zero_u64"
+            }
+        }
         Type::TYPE_INT32 | Type::TYPE_SINT32 | Type::TYPE_SFIXED32 => {
-            "::buffa::json_helpers::skip_if::is_zero_i32"
+            if is_extern {
+                "::buffa::json_helpers::skip_if::is_zero_i32_extern"
+            } else {
+                "::buffa::json_helpers::skip_if::is_zero_i32"
+            }
         }
-        Type::TYPE_UINT32 | Type::TYPE_FIXED32 => "::buffa::json_helpers::skip_if::is_zero_u32",
+        Type::TYPE_UINT32 | Type::TYPE_FIXED32 => {
+            if is_extern {
+                "::buffa::json_helpers::skip_if::is_zero_u32_extern"
+            } else {
+                "::buffa::json_helpers::skip_if::is_zero_u32"
+            }
+        }
         Type::TYPE_BOOL => "::buffa::json_helpers::skip_if::is_false",
-        Type::TYPE_FLOAT => "::buffa::json_helpers::skip_if::is_zero_f32",
-        Type::TYPE_DOUBLE => "::buffa::json_helpers::skip_if::is_zero_f64",
-        Type::TYPE_STRING => "::buffa::json_helpers::skip_if::is_empty_str",
+        Type::TYPE_FLOAT => {
+            if is_extern {
+                "::buffa::json_helpers::skip_if::is_zero_f32_extern"
+            } else {
+                "::buffa::json_helpers::skip_if::is_zero_f32"
+            }
+        }
+        Type::TYPE_DOUBLE => {
+            if is_extern {
+                "::buffa::json_helpers::skip_if::is_zero_f64_extern"
+            } else {
+                "::buffa::json_helpers::skip_if::is_zero_f64"
+            }
+        }
+        Type::TYPE_STRING => {
+            if is_extern {
+                "::buffa::json_helpers::skip_if::is_empty_str_extern"
+            } else {
+                "::buffa::json_helpers::skip_if::is_empty_str"
+            }
+        }
         Type::TYPE_BYTES => "::buffa::json_helpers::skip_if::is_empty_bytes",
     }
 }
@@ -2892,6 +3114,7 @@ fn singular_skip_predicate(field_type: Type, features: &ResolvedFeatures) -> &'s
 fn serde_field_attr(
     ctx: &CodeGenContext,
     field: &crate::generated::descriptor::FieldDescriptorProto,
+    proto_fqn: &str,
     field_name: &str,
     info: &FieldInfo,
     features: &ResolvedFeatures,
@@ -2899,9 +3122,16 @@ fn serde_field_attr(
     let field_type = crate::impl_message::effective_type(ctx, field, features);
     let field_features = crate::features::resolve_field(ctx, field, features);
     let json_name = field.json_name.as_deref().unwrap_or(field_name);
-    let (with_module, null_deser) = field_deser_modules(field_type, info, &field_features);
 
-    let skip_if = skip_serializing_predicate(field_type, info, &field_features);
+    // FQN format matches `classify_field` (`.{proto_fqn}.{field_name}`)
+    // so the same `extern_field_paths` entries match here.
+    let field_fqn = format!(".{proto_fqn}.{field_name}");
+    let is_extern = ctx.lookup_extern_field_path(&field_fqn).is_some();
+
+    let (with_module, null_deser) =
+        field_deser_modules(field_type, info, &field_features, is_extern);
+
+    let skip_if = skip_serializing_predicate(field_type, info, &field_features, is_extern);
 
     // Proto3 JSON spec: parsers must accept both the camelCase json_name
     // and the original proto field name.  Emit `alias` when they differ.
@@ -3042,6 +3272,17 @@ fn generate_custom_default(
             crate::impl_message::field_string_repr(ctx, proto_fqn, field_name),
             &crate::impl_message::field_bytes_repr(ctx, proto_fqn, field_name),
         )? {
+            let expr = if field_type == Type::TYPE_STRING
+                || crate::impl_text::is_extern_eligible_numeric(field_type)
+            {
+                ctx.wrap_extern_decode(
+                    &format!(".{proto_fqn}.{field_name}"),
+                    &crate::impl_text::extern_inner_ty(field_type),
+                    expr,
+                )?
+            } else {
+                expr
+            };
             field_inits.push(quote! { #field_ident: #expr, });
         } else if let Some(expr) = crate::defaults::open_enum_bare_default_value(
             field,

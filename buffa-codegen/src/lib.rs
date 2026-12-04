@@ -1170,6 +1170,51 @@ pub struct TableCodecFallbackReason {
     pub messages: Vec<String>,
 }
 
+/// User-supplied per-field type swap. See [`CodeGenConfig::extern_field_paths`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct ExternFieldPath {
+    /// Fully-qualified proto field path prefix (e.g. `".my.pkg.MyMessage.my_field"`).
+    /// Matched against fields using proto-segment-aware prefix matching, mirroring
+    /// `bytes_fields` and `extern_paths`.
+    pub fqn_prefix: String,
+    /// Rust path used for the owned struct field type.
+    pub owned_path: String,
+    /// Rust path used for the view struct field type. If `None`, views fall
+    /// back to the underlying scalar so they remain zero-copy. Configuring
+    /// a view path on a non-string field is a build error (validated at
+    /// `generate` time, not at construction). When `generate_views = false`,
+    /// view paths are ignored.
+    pub view_path: Option<String>,
+}
+
+impl ExternFieldPath {
+    /// Convenience constructor; `view_path` defaults to `None`, meaning
+    /// views fall back to the underlying scalar (zero-copy).
+    #[must_use]
+    pub fn new(fqn_prefix: impl Into<String>, owned_path: impl Into<String>) -> Self {
+        Self {
+            fqn_prefix: fqn_prefix.into(),
+            owned_path: owned_path.into(),
+            view_path: None,
+        }
+    }
+
+    /// Builder-style: set the view-side type path.
+    ///
+    /// See [`view_path`](Self::view_path) for the contract; this is meaningful
+    /// only for `TYPE_STRING` fields and is validated at `generate` time.
+    ///
+    /// The view path must be the bare type name without lifetime parameters
+    /// (e.g. `"::my_crate::wrap::FooRef"`). Codegen attaches `<'a>` /
+    /// `<'_>` automatically at field-declaration and conversion sites.
+    #[must_use]
+    pub fn with_view_path(mut self, view_path: impl Into<String>) -> Self {
+        self.view_path = Some(view_path.into());
+        self
+    }
+}
+
 /// Configuration for code generation.
 #[derive(Debug, Clone)]
 #[non_exhaustive]
@@ -1548,6 +1593,127 @@ pub struct CodeGenConfig {
     /// `#[derive(strum::EnumIter)]` when the user does not want to apply the
     /// same attribute to every message in the matched scope.
     pub enum_attributes: Vec<(String, String)>,
+    /// Replace the emitted Rust type for matching scalar fields with a
+    /// user-supplied path.
+    ///
+    /// # Brand contract
+    ///
+    /// **Always required on every brand** (applies to all variants below):
+    /// - `::core::clone::Clone` — buffa's owned struct derives `Clone`.
+    /// - `::core::cmp::PartialEq` — buffa's owned struct derives `PartialEq`.
+    /// - `::core::fmt::Debug` — buffa emits a manual `Debug` impl that
+    ///   calls `.field(name, &self.x)`, so each field's type must be
+    ///   `Debug`.
+    ///
+    /// **Owned brand** (`owned_path`):
+    /// - `::core::convert::From<Inner>` (decode; binary + JSON via
+    ///   `proto_string_extern` / `opt_string_extern` /
+    ///   `{int32,uint32,...}_extern` / `opt_{int32,uint32,...}_extern`
+    ///   shims).
+    /// - `::core::convert::AsRef<Inner>` (encode/size). For string fields,
+    ///   `Inner = ::buffa::alloc::string::String`.
+    /// - `::core::default::Default` — required when the field has implicit
+    ///   presence (proto3 non-optional); `clear()`, the message's derived
+    ///   `Default`, and the JSON skip-defaults predicates call this.
+    ///   **Oneof variants are exempt**: the enum variant *is* the presence
+    ///   signal, so `Default` is never invoked on a branded variant payload.
+    ///
+    /// The brand does **not** need to impl `serde::Serialize` /
+    /// `serde::Deserialize`. Buffa's generated `#[serde(with = "...")]`
+    /// attributes route through the `*_extern` shim modules, which use
+    /// `From<Inner>` / `AsRef<Inner>` directly. The brand is invisible
+    /// to serde at every singular and explicit-presence call site.
+    ///
+    /// **Owned brand for a string field — additional, when `generate_views = true`:**
+    /// - `::core::convert::From<&str>` — used by view→owned when `view_path`
+    ///   is unset (the view side keeps the raw `&'a str`).
+    /// - `::core::convert::From<&View>` — used by view→owned when `view_path`
+    ///   is set; `View` is the type at `view_path`.
+    ///
+    /// **View brand** (`view_path`, only meaningful for `TYPE_STRING`):
+    /// - **The `view_path` string MUST be the bare type name without
+    ///   lifetime parameters** (e.g. `"::my_crate::wrap::FooRef"` — NOT
+    ///   `"::my_crate::wrap::FooRef<'a>"`). Codegen attaches `<'a>` /
+    ///   `<'_>` automatically at field-declaration and conversion sites.
+    /// - `::core::convert::From<&'a str>` (decode).
+    /// - `::core::convert::AsRef<str>` — encode/size. The borrowed view
+    ///   never owns a `String`, so the wrap helper uses `AsRef<str>` and
+    ///   feeds the result into `string_encoded_len(&str)` /
+    ///   `encode_string(&str, _)`. (Owned side keeps `AsRef<String>`.)
+    /// - `::core::default::Default` — required because the view struct's
+    ///   default emission constructs each field via `Default::default()`.
+    ///   When at least one field on a message has a `view_path`, codegen
+    ///   replaces the view struct's `#[derive(Default)]` with an explicit
+    ///   `impl Default`.
+    /// - `::core::clone::Clone` + `::core::marker::Copy` +
+    ///   `::core::fmt::Debug` + `::core::cmp::PartialEq` — buffa's view
+    ///   struct derives `Clone, Debug` (always) plus `Default` (when no
+    ///   extern view-path field is present); each field type must satisfy
+    ///   those bounds.
+    ///
+    /// **Numeric brand** (no view variant; `view_path` on a numeric field
+    /// is a build error):
+    /// - `::core::convert::From<Inner>` and `::core::convert::AsRef<Inner>`
+    ///   on the owned brand.
+    /// - `::core::default::Default` — same implicit-presence rule as
+    ///   strings.
+    ///
+    /// View structs always store the raw scalar for numeric extern fields;
+    /// view→owned wraps via `<Owned as From<Inner>>::from(view_value)` at
+    /// the conversion site.
+    ///
+    /// # Limitations
+    ///
+    /// Vtable reflection does not support branded fields; use
+    /// [`ReflectMode::Bridge`] for reflection through the wire codec.
+    /// A branded string field cannot also select a non-default
+    /// [`StringRepr`]: its brand contract uses `String` as the inner type.
+    /// Both combinations are rejected at generation time.
+    ///
+    /// **Repeated string extern fields with `generate_json = true`** currently
+    /// require the brand to additionally impl `serde::Serialize` +
+    /// `serde::Deserialize`. The repeated path falls through to serde
+    /// derive's `Vec<Brand>: Serialize/Deserialize`, which requires those
+    /// bounds. Repeated numeric fields use brand-aware ProtoJSON shims,
+    /// requiring only `From<Inner>` / `AsRef<Inner>`; quoted integers,
+    /// exponent notation and special floating-point values follow the same
+    /// rules as unbranded fields. Singular and explicit-presence
+    /// (`Option<Brand>`) paths also impose no serde requirement on the brand.
+    ///
+    /// # Oneof variants
+    ///
+    /// **Supported** for `TYPE_STRING` and numeric scalar variants
+    /// (`int32`/`int64`/`uint32`/`uint64`/`sint32`/`sint64`/`fixed32`/
+    /// `fixed64`/`sfixed32`/`sfixed64`/`float`/`double`). Branded variants
+    /// land as the brand type in both the owned enum and (for strings
+    /// with `view_path`) the view enum; numeric view variants stay raw
+    /// scalar and apply the brand `From<Inner>` at `to_owned_message`.
+    /// The brand contract is identical to the non-oneof case
+    /// (`From<Inner>` and `AsRef<Inner>`; `Default` is only required for
+    /// non-oneof implicit-presence scalars — oneof variants never call
+    /// `Default` on the brand).
+    ///
+    /// **FQN convention (important):** for an oneof variant the FQN
+    /// omits the oneof name segment. A variant `string subpath = 1`
+    /// inside `oneof k` in message `pkg.Msg` matches `.pkg.Msg.subpath`,
+    /// **not** `.pkg.Msg.k.subpath`. This matches `bytes_fields` and
+    /// differs from `field_attributes`, which includes the oneof name.
+    /// `lookup_extern_field_path` is the authoritative form. An entry
+    /// matching no field in the generated descriptors is a build error.
+    ///
+    /// `view_path` is rejected for numeric oneof variants. Bytes brands
+    /// are unsupported, including inside oneofs. A non-default
+    /// `bytes_fields` rule takes precedence: the bytes representation is
+    /// emitted and the matching extern entry is ignored, just as for an
+    /// ordinary bytes field. Without that rule, the extern entry is rejected.
+    ///
+    /// # Map keys / values and other unsupported shapes
+    ///
+    /// Map keys/values are excluded from the lookup. `bytes`-typed
+    /// fields matched by `bytes_fields` take precedence over any extern
+    /// path entry. `TYPE_BYTES`, `TYPE_BOOL`, `TYPE_MESSAGE`,
+    /// `TYPE_GROUP`, and `TYPE_ENUM` are not supported wire types.
+    pub extern_field_paths: Vec<ExternFieldPath>,
     /// Custom attributes to inject on generated oneof enums only (not messages,
     /// not regular enums).
     ///
@@ -2048,6 +2214,7 @@ impl Default for CodeGenConfig {
             field_attributes: Vec::new(),
             message_attributes: Vec::new(),
             enum_attributes: Vec::new(),
+            extern_field_paths: Vec::new(),
             oneof_attributes: Vec::new(),
             oneof_struct_field_attributes: Vec::new(),
             gate_impls_on_crate_features: false,
@@ -3491,6 +3658,7 @@ pub fn generate_with_diagnostics(
     }
     let ctx = context::CodeGenContext::for_generate(file_descriptors, files_to_generate, config);
 
+    validate_extern_field_paths(&ctx, file_descriptors, files_to_generate)?;
     // An inert rule means the user opted a path out of its default semantics
     // and silently didn't get it — warn per rule so typos surface at build
     // time instead of as production behavior surprises.
@@ -3878,6 +4046,238 @@ pub enum IncludeMode<'a> {
     Relative(&'a str),
     /// `include!(concat!(env!("OUT_DIR"), "/<file>"))` — for build.rs output.
     OutDir,
+}
+
+/// Validate all `extern_field_paths` entries in any file being generated.
+///
+/// Three checks are performed:
+///
+/// 1. **Bare view-path** — each entry's `view_path` must be a bare type
+///    name without lifetime parameters; codegen attaches `<'a>` / `<'_>`
+///    automatically at field-declaration and conversion sites. A
+///    `view_path` containing `<` is rejected up-front so the user sees a
+///    clear error instead of opaque `prettyplease`/`syn` failures inside
+///    generated code.
+///
+/// 2. **Wire-type guard** — `extern_field_path` is only supported for
+///    `TYPE_STRING` and numeric scalar types (`TYPE_INT32` through
+///    `TYPE_DOUBLE`). Using it on `TYPE_BYTES`, `TYPE_MESSAGE`,
+///    `TYPE_GROUP`, `TYPE_ENUM`, or `TYPE_BOOL` is a configuration error.
+///    Two silent exceptions apply:
+///    - A `TYPE_BYTES` field already covered by `bytes_fields` silently skips
+///      (the bytes guard already wins; precedence semantics from Task 7).
+///    - A `TYPE_MESSAGE` field that is a map field silently skips (codegen
+///      already no-ops extern entries on map fields).
+///
+/// 3. **View-path guard** — `view_path` is meaningful only for
+///    `TYPE_STRING` fields. A `view_path` on any numeric scalar is a
+///    configuration mistake.
+///
+/// Only files listed in `files_to_generate` are walked; dependency files are
+/// not the caller's responsibility and are excluded.
+///
+/// # Errors
+///
+/// Returns [`CodeGenError::InvalidTypePath`] for the bare-path check, and
+/// [`CodeGenError::Other`] naming the offending field FQN and its actual
+/// wire type when either field-level constraint is violated.
+fn validate_extern_field_paths(
+    ctx: &context::CodeGenContext,
+    file_descriptors: &[FileDescriptorProto],
+    files_to_generate: &[String],
+) -> Result<(), CodeGenError> {
+    if ctx.config.extern_field_paths.is_empty() {
+        return Ok(());
+    }
+
+    // Per-entry shape check: view_path must be a bare type name. Codegen
+    // attaches `<'a>` / `<'_>` automatically at field-declaration and
+    // conversion sites; embedding a lifetime parameter in the user-supplied
+    // string produces invalid syntax (e.g. `FooRef<'a><'a>`) deep inside
+    // generated code where the diagnostic is unhelpful.
+    for entry in &ctx.config.extern_field_paths {
+        if let Some(view_path) = &entry.view_path {
+            if view_path.contains('<') {
+                return Err(CodeGenError::InvalidTypePath(format!(
+                    "extern_field_path view_path {view_path:?} must be a bare type \
+                     name; codegen attaches the view lifetime <'a> automatically. \
+                     Strip the lifetime parameter from your view_path argument."
+                )));
+            }
+        }
+    }
+
+    // Track which entries match at least one field. After the walk, any
+    // entry whose `fqn_prefix` never matched is reported. This catches
+    // the most common typo class — most notably writing
+    // `.Msg.oneof.variant` (the `field_attributes` convention) instead of
+    // `.Msg.variant` (the `extern_field_paths` convention). Without this
+    // check the swap silently no-ops and the user only notices by
+    // inspecting generated code.
+    let mut matched: std::collections::HashSet<&str> = std::collections::HashSet::new();
+
+    for file_name in files_to_generate {
+        let Some(file) = file_descriptors
+            .iter()
+            .find(|f| f.name.as_deref() == Some(file_name.as_str()))
+        else {
+            // FileNotFound will be caught later; skip here.
+            continue;
+        };
+        let package = file.package.as_deref().unwrap_or("");
+        walk_messages_for_extern_validation(
+            ctx,
+            &file.message_type,
+            package,
+            &features::for_file(file),
+            true,
+            &mut matched,
+        )?;
+    }
+
+    let unmatched: Vec<&ExternFieldPath> = ctx
+        .config
+        .extern_field_paths
+        .iter()
+        .filter(|entry| !matched.contains(entry.fqn_prefix.as_str()))
+        .collect();
+    if !unmatched.is_empty() {
+        let list = unmatched
+            .iter()
+            .map(|entry| format!("  {} -> {}", entry.fqn_prefix, entry.owned_path))
+            .collect::<Vec<_>>()
+            .join("\n");
+        return Err(CodeGenError::Other(format!(
+            "extern_field_paths configured for field paths that do not match any \
+             field in the descriptors being generated:\n{list}\n\n\
+             Common cause: oneof variant FQNs omit the oneof name segment \
+             (e.g. `.Msg.variant`, NOT `.Msg.oneof_name.variant`) — this \
+             diverges from `field_attributes`. See \
+             `CodeGenConfig::extern_field_paths` rustdoc for details."
+        )));
+    }
+    Ok(())
+}
+
+fn walk_messages_for_extern_validation<'a>(
+    ctx: &'a context::CodeGenContext,
+    messages: &[crate::generated::descriptor::DescriptorProto],
+    scope: &str,
+    parent_features: &features::ResolvedFeatures,
+    top_level: bool,
+    matched: &mut std::collections::HashSet<&'a str>,
+) -> Result<(), CodeGenError> {
+    use crate::generated::descriptor::field_descriptor_proto::Type;
+
+    for msg in messages {
+        let message_features = features::message_scope_features(parent_features, msg, top_level);
+        let msg_name = msg.name.as_deref().unwrap_or("");
+        let msg_fqn = if scope.is_empty() {
+            format!(".{msg_name}")
+        } else if scope.starts_with('.') {
+            format!("{scope}.{msg_name}")
+        } else {
+            format!(".{scope}.{msg_name}")
+        };
+
+        for field in &msg.field {
+            let field_name = field.name.as_deref().unwrap_or("");
+            let field_fqn = format!("{msg_fqn}.{field_name}");
+            let Some(entry) = ctx.lookup_extern_field_path(&field_fqn) else {
+                continue;
+            };
+            matched.insert(entry.fqn_prefix.as_str());
+            let wire_type = impl_message::effective_type(ctx, field, &message_features);
+
+            // Allowed wire types for extern_field_path: string + numeric scalars.
+            let is_allowed = matches!(
+                wire_type,
+                Type::TYPE_STRING
+                    | Type::TYPE_INT32
+                    | Type::TYPE_UINT32
+                    | Type::TYPE_SINT32
+                    | Type::TYPE_FIXED32
+                    | Type::TYPE_SFIXED32
+                    | Type::TYPE_INT64
+                    | Type::TYPE_UINT64
+                    | Type::TYPE_SINT64
+                    | Type::TYPE_FIXED64
+                    | Type::TYPE_SFIXED64
+                    | Type::TYPE_FLOAT
+                    | Type::TYPE_DOUBLE
+            );
+
+            if !is_allowed {
+                // Special case: TYPE_BYTES covered by bytes_fields → silent precedence
+                // (the use_bytes guard already prevents the swap; existing tests pin
+                // this behavior). Without bytes_fields covering it, the user has
+                // misused extern_field_path on a bytes field — reject with a clear error.
+                if field.r#type == Some(Type::TYPE_BYTES)
+                    && !ctx.bytes_repr(&field_fqn).is_default()
+                {
+                    continue;
+                }
+                // Special case: map fields have TYPE_MESSAGE but are silently skipped
+                // by codegen (the extern entry is a no-op), so don't reject them here.
+                if wire_type == Type::TYPE_MESSAGE
+                    && crate::message::find_map_entry(msg, field).is_some()
+                {
+                    continue;
+                }
+                return Err(CodeGenError::Other(format!(
+                    "extern_field_path is set for field '{field_fqn}' but its wire type is \
+                     {wire_type:?} — only TYPE_STRING and numeric scalar types are supported. \
+                     For TYPE_BYTES use `bytes_fields`; for TYPE_MESSAGE / TYPE_GROUP use \
+                     `extern_paths`; TYPE_ENUM and TYPE_BOOL have no extern_field_path support."
+                )));
+            }
+
+            if ctx.config.generate_reflection_vtable {
+                return Err(CodeGenError::Other(format!(
+                    "extern_field_path on '{field_fqn}' is incompatible with vtable reflection; \
+                     use ReflectMode::Bridge (plugin: reflect_mode=bridge) to reflect branded \
+                     fields through their wire codec"
+                )));
+            }
+            if wire_type == Type::TYPE_STRING && !ctx.string_repr(&field_fqn).is_default() {
+                return Err(CodeGenError::Other(format!(
+                    "extern_field_path on '{field_fqn}' is incompatible with a non-default \
+                     string_fields representation; remove that string_type rule or select \
+                     StringRepr::String for this field, because the brand wraps String"
+                )));
+            }
+
+            if entry.view_path.is_some() && wire_type != Type::TYPE_STRING {
+                return Err(CodeGenError::Other(format!(
+                    "extern_field_view_path (view_path) is set for field '{field_fqn}' but its \
+                     wire type is {wire_type:?}, not TYPE_STRING — view paths are meaningful \
+                     only for string-backed fields; numeric scalars store their value by-value \
+                     in views and have no borrowed (numeric) counterpart"
+                )));
+            }
+        }
+
+        // Recurse into nested types, skipping synthetic map-entry messages
+        // (they can't have user extern entries).
+        let nested = msg
+            .nested_type
+            .iter()
+            .filter(|m| m.options.as_option().and_then(|o| o.map_entry) != Some(true));
+        for nested_msg in nested {
+            let nested_msgs = std::slice::from_ref(nested_msg);
+            // msg_fqn already starts with '.'; strip it for the scope argument
+            // which is re-prefixed inside the recursive call.
+            walk_messages_for_extern_validation(
+                ctx,
+                nested_msgs,
+                msg_fqn.trim_start_matches('.'),
+                &message_features,
+                false,
+                matched,
+            )?;
+        }
+    }
+    Ok(())
 }
 
 /// The corpus-wide state `CodeGenContext` derives on every `generate()`

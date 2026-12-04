@@ -7,7 +7,7 @@ use std::sync::Arc;
 use crate::features::{self, ResolvedFeatures};
 use crate::generated::descriptor::{DescriptorProto, EnumDescriptorProto, FileDescriptorProto};
 use crate::oneof::to_snake_case;
-use crate::CodeGenConfig;
+use crate::{CodeGenConfig, ExternFieldPath};
 
 /// The single reserved module name under which all ancillary generated types
 /// (views, oneof enums, extensions, `register_types`) live.
@@ -1568,6 +1568,338 @@ impl<'a> CodeGenContext<'a> {
             .rev()
             .find(|(prefix, _)| matches_proto_prefix(prefix, field_fqn))
             .map_or(crate::RepeatedRepr::default(), |(_, repr)| repr.clone())
+    }
+
+    /// Look up the extern field path entry, if any, that matches `field_fqn`.
+    /// Returns the first matching entry — caller-provided ordering applies.
+    ///
+    /// `field_fqn` is `".pkg.Msg.field"` for top-level fields and
+    /// `".pkg.Msg.NestedMsg.field"` for fields on nested messages. **For
+    /// fields declared inside a `oneof` the FQN omits the oneof name
+    /// segment** — e.g. a variant `string subpath = 1` inside `oneof k`
+    /// in `pkg.Msg` matches `".pkg.Msg.subpath"`, NOT
+    /// `".pkg.Msg.k.subpath"`. This diverges from `field_attributes` and
+    /// `bytes_fields`, both of which include the oneof name. See
+    /// [`crate::CodeGenConfig::extern_field_paths`] for the rationale.
+    pub fn lookup_extern_field_path(&self, field_fqn: &str) -> Option<&ExternFieldPath> {
+        self.config
+            .extern_field_paths
+            .iter()
+            .find(|entry| matches_proto_prefix(&entry.fqn_prefix, field_fqn))
+    }
+
+    /// Wrap a decoded scalar `Inner`-typed expression for assignment into a
+    /// field whose Rust type was swapped via `extern_field_paths`.
+    /// Returns the original expression untouched when no swap applies.
+    ///
+    /// Emits the explicit-trait form
+    /// `<Owned as ::core::convert::From<Inner>>::from(decoded_expr)` so the
+    /// call site compiles even if the extern type later grows additional
+    /// `From` impls that would otherwise cause inference ambiguity.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::CodeGenError::InvalidTypePath`] when the matched
+    /// entry's `owned_path` fails to parse as a Rust type.
+    pub fn wrap_extern_decode(
+        &self,
+        field_fqn: &str,
+        inner_ty: &proc_macro2::TokenStream,
+        decoded_expr: proc_macro2::TokenStream,
+    ) -> Result<proc_macro2::TokenStream, crate::CodeGenError> {
+        let Some(entry) = self.lookup_extern_field_path(field_fqn) else {
+            return Ok(decoded_expr);
+        };
+        let owned_ty: syn::Type = syn::parse_str(&entry.owned_path)
+            .map_err(|_| crate::CodeGenError::InvalidTypePath(entry.owned_path.clone()))?;
+        Ok(quote::quote! {
+            <#owned_ty as ::core::convert::From<#inner_ty>>::from(#decoded_expr)
+        })
+    }
+
+    /// Wrap a field reference for an encode or size call that takes `&Inner`
+    /// (string-backed scalars). Returns `&Inner` either way: when no swap
+    /// applies, returns `field_ref_expr` unchanged; otherwise emits
+    /// `<Owned as ::core::convert::AsRef<Inner>>::as_ref(field_ref_expr)`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::CodeGenError::InvalidTypePath`] when the matched
+    /// entry's `owned_path` fails to parse as a Rust type.
+    pub fn wrap_extern_encode_ref(
+        &self,
+        field_fqn: &str,
+        inner_ty: &proc_macro2::TokenStream,
+        field_ref_expr: proc_macro2::TokenStream,
+    ) -> Result<proc_macro2::TokenStream, crate::CodeGenError> {
+        let Some(entry) = self.lookup_extern_field_path(field_fqn) else {
+            return Ok(field_ref_expr);
+        };
+        let owned_ty: syn::Type = syn::parse_str(&entry.owned_path)
+            .map_err(|_| crate::CodeGenError::InvalidTypePath(entry.owned_path.clone()))?;
+        Ok(quote::quote! {
+            <#owned_ty as ::core::convert::AsRef<#inner_ty>>::as_ref(#field_ref_expr)
+        })
+    }
+
+    /// Wrap a field expression for an encode call that takes `Inner` by value
+    /// (numeric scalars; `Inner: Copy`). Returns an `Inner` value.
+    ///
+    /// Two arguments because the unswapped and swapped paths need different
+    /// shapes at each call site:
+    /// - `field_value_expr` is the unswapped expression already evaluating to
+    ///   `Inner` (e.g. `v` from `Some(v) = self.#ident`, or `self.#ident` for
+    ///   implicit-presence, or `*v` from a `for v in &self.#ident` loop).
+    /// - `field_ref_expr` is the swapped expression evaluating to `&Owned`
+    ///   (e.g. `&v`, `&self.#ident`, or `v` from a `for v in &Vec<Owned>`
+    ///   loop where `v` is already `&Owned`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::CodeGenError::InvalidTypePath`] when the matched
+    /// entry's `owned_path` fails to parse as a Rust type.
+    pub fn wrap_extern_encode_value(
+        &self,
+        field_fqn: &str,
+        inner_ty: &proc_macro2::TokenStream,
+        field_value_expr: proc_macro2::TokenStream,
+        field_ref_expr: proc_macro2::TokenStream,
+    ) -> Result<proc_macro2::TokenStream, crate::CodeGenError> {
+        let Some(entry) = self.lookup_extern_field_path(field_fqn) else {
+            return Ok(field_value_expr);
+        };
+        let owned_ty: syn::Type = syn::parse_str(&entry.owned_path)
+            .map_err(|_| crate::CodeGenError::InvalidTypePath(entry.owned_path.clone()))?;
+        Ok(quote::quote! {
+            *<#owned_ty as ::core::convert::AsRef<#inner_ty>>::as_ref(#field_ref_expr)
+        })
+    }
+
+    /// Wrap a view-decoded `&str` (or `&[u8]`) expression for a field whose
+    /// view-side type was swapped via `extern_field_paths` with a `view_path`.
+    /// Returns the original expression untouched when no view swap applies.
+    ///
+    /// Emits the explicit-trait form
+    /// `<View as ::core::convert::From<Inner>>::from(decoded_expr)` so the
+    /// call site compiles even if the extern view type later grows additional
+    /// `From` impls that would otherwise cause inference ambiguity.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::CodeGenError::InvalidTypePath`] when the matched
+    /// entry's `view_path` fails to parse as a Rust type.
+    pub fn wrap_extern_view_decode(
+        &self,
+        field_fqn: &str,
+        borrowed_inner_ty: &proc_macro2::TokenStream,
+        decoded_expr: proc_macro2::TokenStream,
+    ) -> Result<proc_macro2::TokenStream, crate::CodeGenError> {
+        let Some(entry) = self.lookup_extern_field_path(field_fqn) else {
+            return Ok(decoded_expr);
+        };
+        let Some(view_path) = entry.view_path.as_deref() else {
+            return Ok(decoded_expr);
+        };
+        let view_ty: syn::Type = syn::parse_str(view_path)
+            .map_err(|_| crate::CodeGenError::InvalidTypePath(view_path.to_string()))?;
+        Ok(quote::quote! {
+            <#view_ty as ::core::convert::From<#borrowed_inner_ty>>::from(#decoded_expr)
+        })
+    }
+
+    /// View-side counterpart of [`Self::wrap_extern_encode_ref`]: wrap a view-field
+    /// reference (e.g. `&self.path` where `self.path: BrandRef<'a>`) for the
+    /// string-encode/size call sites that consume `&str`.
+    ///
+    /// Unlike [`Self::wrap_extern_encode_ref`] (which uses `AsRef<String>` because
+    /// the owned brand owns its inner `String`), the view-side wrap uses
+    /// `AsRef<str>`. A borrowed view such as `BrandRef<'a>(&'a str)` cannot
+    /// return `&String` — it never owns one — so the contract for the view
+    /// brand is `AsRef<str>`. The downstream callers feed the `&str` result
+    /// into `string_encoded_len(&str)` / `encode_string(&str, _)`, both of
+    /// which take `&str`.
+    ///
+    /// Returns the original expression untouched when no swap with a
+    /// `view_path` applies. `inner_ty` is unused for the wrap shape itself
+    /// (the `AsRef<str>` target is fixed) but kept in the signature for
+    /// symmetry with the owned-side helper and for future numeric-view
+    /// extensions.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::CodeGenError::InvalidTypePath`] when the matched
+    /// entry's `view_path` fails to parse as a Rust type.
+    pub fn wrap_extern_view_encode_ref(
+        &self,
+        field_fqn: &str,
+        _inner_ty: &proc_macro2::TokenStream,
+        field_ref_expr: proc_macro2::TokenStream,
+    ) -> Result<proc_macro2::TokenStream, crate::CodeGenError> {
+        let Some(entry) = self.lookup_extern_field_path(field_fqn) else {
+            return Ok(field_ref_expr);
+        };
+        let Some(view_path) = entry.view_path.as_deref() else {
+            return Ok(field_ref_expr);
+        };
+        let view_ty: syn::Type = syn::parse_str(view_path)
+            .map_err(|_| crate::CodeGenError::InvalidTypePath(view_path.to_string()))?;
+        Ok(quote::quote! {
+            <#view_ty as ::core::convert::AsRef<str>>::as_ref(#field_ref_expr)
+        })
+    }
+
+    /// View-side numeric counterpart of [`Self::wrap_extern_encode_value`].
+    ///
+    /// Numeric fields without a `view_path` keep the raw scalar in the view
+    /// (no Brand-typed view), so the unwrapped path is just `field_value_expr`
+    /// — this helper returns it unchanged in that case.
+    ///
+    /// When `view_path` is set (rare — `with_view_path` on a numeric is
+    /// rejected at validation time), emits the same explicit-trait deref form
+    /// as the owned-side helper.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::CodeGenError::InvalidTypePath`] when the matched
+    /// entry's `view_path` fails to parse as a Rust type.
+    pub fn wrap_extern_view_encode_value(
+        &self,
+        field_fqn: &str,
+        inner_ty: &proc_macro2::TokenStream,
+        field_value_expr: proc_macro2::TokenStream,
+        field_ref_expr: proc_macro2::TokenStream,
+    ) -> Result<proc_macro2::TokenStream, crate::CodeGenError> {
+        let Some(entry) = self.lookup_extern_field_path(field_fqn) else {
+            return Ok(field_value_expr);
+        };
+        let Some(view_path) = entry.view_path.as_deref() else {
+            return Ok(field_value_expr);
+        };
+        let view_ty: syn::Type = syn::parse_str(view_path)
+            .map_err(|_| crate::CodeGenError::InvalidTypePath(view_path.to_string()))?;
+        Ok(quote::quote! {
+            *<#view_ty as ::core::convert::AsRef<#inner_ty>>::as_ref(#field_ref_expr)
+        })
+    }
+
+    /// View → owned conversion for an extern-typed string field.
+    ///
+    /// Emits `<Owned as ::core::convert::From<&View>>::from(&view_expr)`
+    /// when the entry has a `view_path`, or `<Owned as ::core::convert::From<&str>>::from(view_expr)`
+    /// when it doesn't. Returns the original `view_expr` unchanged when no
+    /// entry matches.
+    ///
+    /// When using `with_view_path`, brand authors must impl `From<&BrandRef>`
+    /// on the owned brand. Without `with_view_path`, brand authors must impl
+    /// `From<&str>` on the owned brand. (Both required only when views are
+    /// enabled; the contract is documented on `CodeGenConfig::extern_field_paths`.)
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::CodeGenError::InvalidTypePath`] when either path fails to parse.
+    pub fn wrap_extern_view_to_owned(
+        &self,
+        field_fqn: &str,
+        view_expr: proc_macro2::TokenStream,
+    ) -> Result<proc_macro2::TokenStream, crate::CodeGenError> {
+        let Some(entry) = self.lookup_extern_field_path(field_fqn) else {
+            return Ok(view_expr);
+        };
+        let owned_ty: syn::Type = syn::parse_str(&entry.owned_path)
+            .map_err(|_| crate::CodeGenError::InvalidTypePath(entry.owned_path.clone()))?;
+        match entry.view_path.as_deref() {
+            Some(view_path) => {
+                let view_ty: syn::Type = syn::parse_str(view_path)
+                    .map_err(|_| crate::CodeGenError::InvalidTypePath(view_path.to_string()))?;
+                // The user-supplied view path omits the view lifetime per
+                // contract. Use `<'_>` here so the `From` argument type
+                // names the concrete brand instantiation; Rust's lifetime
+                // elision fills in the underlying lifetime from the call
+                // expression `&#view_expr`.
+                Ok(quote::quote! {
+                    <#owned_ty as ::core::convert::From<&#view_ty<'_>>>::from(&#view_expr)
+                })
+            }
+            None => Ok(quote::quote! {
+                <#owned_ty as ::core::convert::From<&str>>::from(#view_expr)
+            }),
+        }
+    }
+
+    /// Variant of [`Self::wrap_extern_view_to_owned`] that returns `Ok(None)` when
+    /// no entry matches and `Ok(Some(expr))` when a swap applies. Lets
+    /// callers branch on whether the wrap fired without inspecting the
+    /// returned token stream.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::CodeGenError::InvalidTypePath`] when either path fails to parse.
+    pub fn try_wrap_extern_view_to_owned(
+        &self,
+        field_fqn: &str,
+        view_expr: proc_macro2::TokenStream,
+    ) -> Result<Option<proc_macro2::TokenStream>, crate::CodeGenError> {
+        if self.lookup_extern_field_path(field_fqn).is_none() {
+            return Ok(None);
+        }
+        Ok(Some(self.wrap_extern_view_to_owned(field_fqn, view_expr)?))
+    }
+
+    /// View → owned conversion for an extern-typed numeric field. Numeric
+    /// extern fields don't carry a `view_path` (validation rejects it), so
+    /// the view side has the raw scalar; the owned side has the brand.
+    /// Conversion is `<Owned as From<Inner>>::from(view_expr)`.
+    ///
+    /// `inner_ty` is the bare Rust scalar (e.g. `u32`).
+    ///
+    /// Returns `Ok(None)` when no entry matches; `Ok(Some(expr))` when the
+    /// wrap fires.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::CodeGenError::InvalidTypePath`] when the matched
+    /// entry's `owned_path` fails to parse as a Rust type.
+    pub fn try_wrap_extern_view_numeric_to_owned(
+        &self,
+        field_fqn: &str,
+        inner_ty: &proc_macro2::TokenStream,
+        view_expr: proc_macro2::TokenStream,
+    ) -> Result<Option<proc_macro2::TokenStream>, crate::CodeGenError> {
+        let Some(entry) = self.lookup_extern_field_path(field_fqn) else {
+            return Ok(None);
+        };
+        let owned_ty: syn::Type = syn::parse_str(&entry.owned_path)
+            .map_err(|_| crate::CodeGenError::InvalidTypePath(entry.owned_path.clone()))?;
+        Ok(Some(quote::quote! {
+            <#owned_ty as ::core::convert::From<#inner_ty>>::from(#view_expr)
+        }))
+    }
+
+    /// Sibling of [`Self::try_wrap_extern_view_numeric_to_owned`] that returns the
+    /// fully-qualified function path `<Owned as From<Inner>>::from` (no call).
+    /// Use at `.map(...)` and similar fn-pointer call sites to avoid
+    /// `clippy::redundant_closure` while preserving explicit-trait
+    /// disambiguation.
+    ///
+    /// Returns `Ok(None)` when no entry matches.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::CodeGenError::InvalidTypePath`] when the matched
+    /// entry's `owned_path` fails to parse as a Rust type.
+    pub fn try_extern_view_numeric_from_path(
+        &self,
+        field_fqn: &str,
+        inner_ty: &proc_macro2::TokenStream,
+    ) -> Result<Option<proc_macro2::TokenStream>, crate::CodeGenError> {
+        let Some(entry) = self.lookup_extern_field_path(field_fqn) else {
+            return Ok(None);
+        };
+        let owned_ty: syn::Type = syn::parse_str(&entry.owned_path)
+            .map_err(|_| crate::CodeGenError::InvalidTypePath(entry.owned_path.clone()))?;
+        Ok(Some(quote::quote! {
+            <#owned_ty as ::core::convert::From<#inner_ty>>::from
+        }))
     }
 }
 
