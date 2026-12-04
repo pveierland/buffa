@@ -562,6 +562,262 @@ pub mod proto_string {
     }
 }
 
+/// Serde adapter for `(mnos.meta.type)`-style brand wrappers around
+/// [`alloc::string::String`] for **implicit-presence** string fields.
+///
+/// Generic over the brand type `T`. The serialization round-trip is identical
+/// to [`proto_string`]'s — proto3 JSON's plain-string representation — with
+/// one extra `AsRef<String>` / `From<String>` hop. The brand type is inferred
+/// from the field type at the call site (the `with =` attribute carries only
+/// this module's path; serde-derive's expansion supplies `T` via the field's
+/// declared type).
+///
+/// Required impls on `T`:
+/// - `::core::convert::AsRef<::buffa::alloc::string::String>`
+/// - `::core::convert::From<::buffa::alloc::string::String>`
+///
+/// (Identical to the owned-side binary codec contract; no new requirements.)
+///
+/// For **explicit-presence** (`Option<T>`) fields, see [`opt_string_extern`].
+pub mod proto_string_extern {
+    use serde::{Deserializer, Serializer};
+
+    pub fn serialize<T, S>(value: &T, s: S) -> Result<S::Ok, S::Error>
+    where
+        T: ::core::convert::AsRef<alloc::string::String>,
+        S: Serializer,
+    {
+        super::proto_string::serialize(value.as_ref().as_str(), s)
+    }
+
+    pub fn deserialize<'de, T, D>(d: D) -> Result<T, D::Error>
+    where
+        T: ::core::convert::From<alloc::string::String>,
+        D: Deserializer<'de>,
+    {
+        super::proto_string::deserialize(d)
+            .map(<T as ::core::convert::From<alloc::string::String>>::from)
+    }
+}
+
+/// Serde adapter for `Option<Brand>` on **explicit-presence** string fields.
+///
+/// Mirrors [`proto_string_extern`] but lifts the round-trip to the
+/// `Option<T>` layer: `None` round-trips through JSON `null` (matching the
+/// numeric `opt_*` shims' contract) and `Some(brand)` round-trips through
+/// the inner [`proto_string_extern`] semantics.
+///
+/// Without this shim, the serde-derive expansion on `Option<Brand>` would
+/// fall back to `<Option<T> as Serialize>::serialize` / `<Option<T> as
+/// Deserialize>::deserialize`, which require `T: Serialize + Deserialize`.
+/// Routing through `opt_string_extern` lets the brand stay invisible to
+/// serde, matching the contract documented on
+/// [`crate::json_helpers::proto_string_extern`].
+pub mod opt_string_extern {
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    pub fn serialize<T, S>(value: &::core::option::Option<T>, s: S) -> Result<S::Ok, S::Error>
+    where
+        T: ::core::convert::AsRef<alloc::string::String>,
+        S: Serializer,
+    {
+        match value {
+            Some(v) => super::proto_string::serialize(v.as_ref().as_str(), s),
+            None => s.serialize_none(),
+        }
+    }
+
+    pub fn deserialize<'de, T, D>(d: D) -> Result<::core::option::Option<T>, D::Error>
+    where
+        T: ::core::convert::From<alloc::string::String>,
+        D: Deserializer<'de>,
+    {
+        // Use Option<Helper<T>> so JSON null deserializes to None instead of
+        // Some(default) — matches opt_int32 and the rest of the opt_* family.
+        <::core::option::Option<Helper<T>> as Deserialize<'de>>::deserialize(d)
+            .map(|opt| opt.map(|h| h.0))
+    }
+
+    struct Helper<T: ::core::convert::From<alloc::string::String>>(T);
+
+    impl<'de, T> Deserialize<'de> for Helper<T>
+    where
+        T: ::core::convert::From<alloc::string::String>,
+    {
+        fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+            super::proto_string::deserialize(d)
+                .map(|s| Helper(<T as ::core::convert::From<alloc::string::String>>::from(s)))
+        }
+    }
+}
+
+// ── numeric extern shims ─────────────────────────────────────────────────────
+
+/// Generates an extern-aware variant of a numeric serde with-module.
+/// Round-trips through the brand wrapper's `From<Inner>` / `AsRef<Inner>`
+/// impls; serialize uses the existing inner-type shim's serializer, and
+/// deserialize wraps the inner-type shim's result via the brand's `From`.
+///
+/// `$name` is the new module identifier (e.g. `uint32_extern`); `$inner`
+/// is the bare Rust scalar type (e.g. `u32`); `$inner_shim` is the
+/// existing vanilla module identifier (e.g. `uint32`).
+macro_rules! numeric_extern_shim {
+    ($name:ident, $inner:ty, $inner_shim:ident) => {
+        pub mod $name {
+            use serde::{Deserializer, Serializer};
+            pub fn serialize<T, S>(value: &T, ser: S) -> Result<S::Ok, S::Error>
+            where
+                T: ::core::convert::AsRef<$inner>,
+                S: Serializer,
+            {
+                super::$inner_shim::serialize(value.as_ref(), ser)
+            }
+            pub fn deserialize<'de, T, D>(de: D) -> Result<T, D::Error>
+            where
+                T: ::core::convert::From<$inner>,
+                D: Deserializer<'de>,
+            {
+                super::$inner_shim::deserialize(de).map(<T as ::core::convert::From<$inner>>::from)
+            }
+        }
+    };
+}
+
+numeric_extern_shim!(int32_extern, i32, int32);
+numeric_extern_shim!(uint32_extern, u32, uint32);
+numeric_extern_shim!(int64_extern, i64, int64);
+numeric_extern_shim!(uint64_extern, u64, uint64);
+numeric_extern_shim!(float_extern, f32, float);
+numeric_extern_shim!(double_extern, f64, double);
+
+/// Serialize branded numeric elements without allocating a projected sequence.
+fn serialize_extern_seq<T, I, S>(values: &[T], serializer: S) -> Result<S::Ok, S::Error>
+where
+    T: AsRef<I>,
+    I: ProtoElemJson,
+    S: serde::Serializer,
+{
+    use serde::ser::SerializeSeq;
+    let mut seq = serializer.serialize_seq(Some(values.len()))?;
+    for value in values {
+        seq.serialize_element(&ProtoJson(value.as_ref()))?;
+    }
+    seq.end()
+}
+
+/// Decode straight into the brand collection, retaining the primitive seed's
+/// ProtoJSON numeric parsing and rejection of null elements.
+fn deserialize_extern_seq<'de, T, I, C, D>(deserializer: D) -> Result<C, D::Error>
+where
+    T: From<I>,
+    I: ProtoElemJson,
+    C: From<alloc::vec::Vec<T>>,
+    D: serde::Deserializer<'de>,
+{
+    struct Visitor<T, I>(core::marker::PhantomData<(T, I)>);
+    impl<'de, T: From<I>, I: ProtoElemJson> serde::de::Visitor<'de> for Visitor<T, I> {
+        type Value = alloc::vec::Vec<T>;
+
+        fn expecting(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+            f.write_str("an array or null")
+        }
+
+        fn visit_unit<E>(self) -> Result<Self::Value, E> {
+            Ok(alloc::vec::Vec::new())
+        }
+
+        fn visit_seq<A: serde::de::SeqAccess<'de>>(
+            self,
+            mut seq: A,
+        ) -> Result<Self::Value, A::Error> {
+            let mut values = alloc::vec::Vec::with_capacity(clamp_size_hint(seq.size_hint()));
+            while let Some(value) =
+                seq.next_element_seed(ProtoElemSeed::<I>(core::marker::PhantomData))?
+            {
+                values.push(T::from(value));
+            }
+            Ok(values)
+        }
+    }
+
+    deserializer
+        .deserialize_any(Visitor::<T, I>(core::marker::PhantomData))
+        .map(C::from)
+}
+
+macro_rules! repeated_numeric_extern_shim {
+    ($name:ident, $inner:ty) => {
+        /// Serde with-module for repeated numeric brands implementing
+        /// `From<Inner>` and `AsRef<Inner>`. Uses ProtoJSON element semantics;
+        /// a null container becomes empty, while null elements are rejected.
+        pub mod $name {
+            pub fn serialize<T, S>(values: &[T], serializer: S) -> Result<S::Ok, S::Error>
+            where
+                T: AsRef<$inner>,
+                S: serde::Serializer,
+            {
+                super::serialize_extern_seq::<T, $inner, S>(values, serializer)
+            }
+
+            pub fn deserialize<'de, T, C, D>(deserializer: D) -> Result<C, D::Error>
+            where
+                T: From<$inner>,
+                C: From<alloc::vec::Vec<T>>,
+                D: serde::Deserializer<'de>,
+            {
+                super::deserialize_extern_seq::<T, $inner, C, D>(deserializer)
+            }
+        }
+    };
+}
+
+repeated_numeric_extern_shim!(repeated_int32_extern, i32);
+repeated_numeric_extern_shim!(repeated_uint32_extern, u32);
+repeated_numeric_extern_shim!(repeated_int64_extern, i64);
+repeated_numeric_extern_shim!(repeated_uint64_extern, u64);
+repeated_numeric_extern_shim!(repeated_float_extern, f32);
+repeated_numeric_extern_shim!(repeated_double_extern, f64);
+
+/// Generates an extern-aware variant of an `Option<Inner>` numeric serde
+/// with-module. Lifts the brand contract over `Option`, mirroring
+/// [`opt_string_extern`]'s shape but for the numeric `opt_*` family.
+///
+/// Relies on `$inner: Copy` for the `*v.as_ref()` deref — true for all
+/// numeric scalars.
+macro_rules! optional_numeric_extern_shim {
+    ($name:ident, $inner:ty, $inner_shim:ident) => {
+        pub mod $name {
+            use serde::{Deserializer, Serializer};
+            pub fn serialize<T, S>(
+                value: &::core::option::Option<T>,
+                ser: S,
+            ) -> Result<S::Ok, S::Error>
+            where
+                T: ::core::convert::AsRef<$inner>,
+                S: Serializer,
+            {
+                let projected: ::core::option::Option<$inner> = value.as_ref().map(|v| *v.as_ref());
+                super::$inner_shim::serialize(&projected, ser)
+            }
+            pub fn deserialize<'de, T, D>(de: D) -> Result<::core::option::Option<T>, D::Error>
+            where
+                T: ::core::convert::From<$inner>,
+                D: Deserializer<'de>,
+            {
+                let v: ::core::option::Option<$inner> = super::$inner_shim::deserialize(de)?;
+                ::core::result::Result::Ok(v.map(<T as ::core::convert::From<$inner>>::from))
+            }
+        }
+    };
+}
+
+optional_numeric_extern_shim!(opt_int32_extern, i32, opt_int32);
+optional_numeric_extern_shim!(opt_uint32_extern, u32, opt_uint32);
+optional_numeric_extern_shim!(opt_int64_extern, i64, opt_int64);
+optional_numeric_extern_shim!(opt_uint64_extern, u64, opt_uint64);
+optional_numeric_extern_shim!(opt_float_extern, f32, opt_float);
+optional_numeric_extern_shim!(opt_double_extern, f64, opt_double);
+
 // ── enum ─────────────────────────────────────────────────────────────────────
 
 /// Serde with-module for `EnumValue<E>` fields that accepts JSON `null` as the default.
@@ -1983,6 +2239,30 @@ pub mod skip_if {
     }
     pub fn is_empty_str(v: &str) -> bool {
         v.is_empty()
+    }
+    /// Extern-aware variant of [`is_empty_str`] for brand wrappers around
+    /// [`alloc::string::String`]. `T` is inferred from the field type.
+    pub fn is_empty_str_extern<T: ::core::convert::AsRef<alloc::string::String>>(v: &T) -> bool {
+        v.as_ref().is_empty()
+    }
+    macro_rules! is_zero_extern {
+        ($name:ident, $inner:ty) => {
+            pub fn $name<T: ::core::convert::AsRef<$inner>>(v: &T) -> bool {
+                *v.as_ref() == <$inner as ::core::default::Default>::default()
+            }
+        };
+    }
+    is_zero_extern!(is_zero_i32_extern, i32);
+    is_zero_extern!(is_zero_u32_extern, u32);
+    is_zero_extern!(is_zero_i64_extern, i64);
+    is_zero_extern!(is_zero_u64_extern, u64);
+    /// Brand-aware [`is_zero_f32`]; preserves negative zero and NaN.
+    pub fn is_zero_f32_extern<T: AsRef<f32>>(v: &T) -> bool {
+        is_zero_f32(v.as_ref())
+    }
+    /// Brand-aware [`is_zero_f64`]; preserves negative zero and NaN.
+    pub fn is_zero_f64_extern<T: AsRef<f64>>(v: &T) -> bool {
+        is_zero_f64(v.as_ref())
     }
     pub fn is_empty_bytes(v: &[u8]) -> bool {
         v.is_empty()

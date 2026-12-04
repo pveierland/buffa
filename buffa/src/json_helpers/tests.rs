@@ -26,6 +26,59 @@ fn clamp_size_hint_caps_large_values() {
 
 // ── proto_seq ───────────────────────────────────────────────────────────
 
+#[derive(Debug, PartialEq)]
+struct NumericBrand(u64);
+
+impl From<u64> for NumericBrand {
+    fn from(value: u64) -> Self {
+        Self(value)
+    }
+}
+
+impl AsRef<u64> for NumericBrand {
+    fn as_ref(&self) -> &u64 {
+        &self.0
+    }
+}
+
+#[derive(Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+struct RepeatedBrandHolder(
+    #[serde(with = "repeated_uint64_extern")] alloc::boxed::Box<[NumericBrand]>,
+);
+
+#[test]
+fn repeated_numeric_extern_supports_non_serde_brands_and_collection_conversion() {
+    let value: RepeatedBrandHolder =
+        serde_json::from_str(r#"["18446744073709551615",10,2e2,"3e2"]"#).unwrap();
+    assert_eq!(
+        &*value.0,
+        &[
+            NumericBrand(u64::MAX),
+            NumericBrand(10),
+            NumericBrand(200),
+            NumericBrand(300)
+        ]
+    );
+    assert_eq!(
+        serde_json::to_string(&value).unwrap(),
+        r#"["18446744073709551615","10","200","300"]"#
+    );
+}
+
+#[test]
+fn repeated_numeric_extern_rejects_null_elements_and_invalid_numbers() {
+    assert!(serde_json::from_str::<RepeatedBrandHolder>("null")
+        .unwrap()
+        .0
+        .is_empty());
+    for input in ["[null]", "[-1]", "[1.5]", r#"["18446744073709551616"]"#] {
+        assert!(
+            serde_json::from_str::<RepeatedBrandHolder>(input).is_err(),
+            "{input}"
+        );
+    }
+}
+
 #[derive(serde::Serialize, serde::Deserialize)]
 struct SeqI64Holder(#[serde(with = "proto_seq")] Vec<i64>);
 
@@ -2286,4 +2339,189 @@ fn adapter_newtypes_match_their_helpers() {
         serde_json::to_string(&ClosedEnumSeqJson(&[TestEnum::Zero, TestEnum::One][..])).unwrap(),
         r#"["ZERO","ONE"]"#
     );
+}
+
+#[cfg(test)]
+mod proto_string_extern_round_trip {
+    use alloc::string::String;
+    use serde::{Deserialize, Serialize};
+
+    #[derive(Debug, PartialEq, Clone)]
+    struct Brand(String);
+
+    impl ::core::convert::From<String> for Brand {
+        fn from(s: String) -> Self {
+            Self(s)
+        }
+    }
+
+    impl ::core::convert::AsRef<String> for Brand {
+        fn as_ref(&self) -> &String {
+            &self.0
+        }
+    }
+
+    #[derive(Debug, PartialEq, Serialize, Deserialize)]
+    struct Wrapper {
+        #[serde(with = "crate::json_helpers::proto_string_extern")]
+        #[serde(skip_serializing_if = "crate::json_helpers::skip_if::is_empty_str_extern")]
+        path: Brand,
+    }
+
+    #[test]
+    fn brand_round_trips_through_proto_string_extern() {
+        let w = Wrapper {
+            path: Brand(String::from("hello")),
+        };
+        let json = serde_json::to_string(&w).expect("serialize");
+        assert_eq!(json, r#"{"path":"hello"}"#);
+        let back: Wrapper = serde_json::from_str(&json).expect("deserialize");
+        assert_eq!(back, w);
+    }
+
+    #[test]
+    fn empty_brand_skipped_by_is_empty_str_extern() {
+        let w = Wrapper {
+            path: Brand(String::new()),
+        };
+        let json = serde_json::to_string(&w).expect("serialize");
+        assert_eq!(json, r#"{}"#);
+    }
+
+    #[test]
+    fn brand_deserializes_from_null_via_proto_string_visitor() {
+        // proto_string accepts JSON null as the empty string; the extern
+        // variant inherits this via super::proto_string delegation.
+        let w: Wrapper = serde_json::from_str(r#"{"path":null}"#).expect("deserialize");
+        assert_eq!(w.path, Brand(String::new()));
+    }
+}
+
+#[cfg(test)]
+mod opt_string_extern_round_trip {
+    use alloc::string::String;
+    use serde::{Deserialize, Serialize};
+
+    #[derive(Debug, PartialEq, Clone)]
+    struct Brand(String);
+
+    impl ::core::convert::From<String> for Brand {
+        fn from(s: String) -> Self {
+            Self(s)
+        }
+    }
+
+    impl ::core::convert::AsRef<String> for Brand {
+        fn as_ref(&self) -> &String {
+            &self.0
+        }
+    }
+
+    #[derive(Debug, PartialEq, Serialize, Deserialize)]
+    struct Wrapper {
+        #[serde(with = "crate::json_helpers::opt_string_extern")]
+        #[serde(skip_serializing_if = "::core::option::Option::is_none")]
+        #[serde(default)]
+        opt_path: ::core::option::Option<Brand>,
+    }
+
+    #[test]
+    fn some_brand_round_trips() {
+        let w = Wrapper {
+            opt_path: Some(Brand(String::from("hello"))),
+        };
+        let json = serde_json::to_string(&w).expect("serialize");
+        assert_eq!(json, r#"{"opt_path":"hello"}"#);
+        let back: Wrapper = serde_json::from_str(&json).expect("deserialize");
+        assert_eq!(back, w);
+    }
+
+    #[test]
+    fn none_round_trips_through_skip_and_default() {
+        let w = Wrapper { opt_path: None };
+        let json = serde_json::to_string(&w).expect("serialize");
+        assert_eq!(json, r#"{}"#);
+        let back: Wrapper = serde_json::from_str(&json).expect("deserialize");
+        assert_eq!(back, w);
+    }
+
+    #[test]
+    fn json_null_deserializes_to_none() {
+        // Critical contract: opt_string_extern must distinguish JSON null
+        // (Option = None) from JSON "" (Option = Some(Brand(""))). This
+        // matches the existing opt_int32 / opt_uint32 / ... family.
+        let w: Wrapper = serde_json::from_str(r#"{"opt_path":null}"#).expect("deserialize");
+        assert_eq!(w.opt_path, None);
+    }
+
+    #[test]
+    fn json_empty_string_deserializes_to_some_empty() {
+        let w: Wrapper = serde_json::from_str(r#"{"opt_path":""}"#).expect("deserialize");
+        assert_eq!(w.opt_path, Some(Brand(String::new())));
+    }
+}
+
+#[cfg(test)]
+mod uint32_extern_round_trip {
+    use serde::{Deserialize, Serialize};
+
+    #[derive(Debug, PartialEq, Clone, Copy)]
+    struct Idx(u32);
+
+    impl ::core::convert::From<u32> for Idx {
+        fn from(v: u32) -> Self {
+            Self(v)
+        }
+    }
+
+    impl ::core::convert::AsRef<u32> for Idx {
+        fn as_ref(&self) -> &u32 {
+            &self.0
+        }
+    }
+
+    #[derive(Debug, PartialEq, Serialize, Deserialize)]
+    struct Wrapper {
+        #[serde(with = "crate::json_helpers::uint32_extern")]
+        #[serde(skip_serializing_if = "crate::json_helpers::skip_if::is_zero_u32_extern")]
+        idx: Idx,
+    }
+
+    #[test]
+    fn brand_round_trips_through_uint32_extern() {
+        let w = Wrapper { idx: Idx(42) };
+        let json = serde_json::to_string(&w).expect("serialize");
+        assert_eq!(json, r#"{"idx":42}"#);
+        let back: Wrapper = serde_json::from_str(&json).expect("deserialize");
+        assert_eq!(back, w);
+    }
+
+    #[test]
+    fn zero_brand_skipped_by_is_zero_u32_extern() {
+        let w = Wrapper { idx: Idx(0) };
+        let json = serde_json::to_string(&w).expect("serialize");
+        assert_eq!(json, r#"{}"#);
+    }
+}
+
+#[test]
+fn extern_float_skip_predicates_preserve_negative_zero() {
+    struct Brand<T>(T);
+    impl<T> AsRef<T> for Brand<T> {
+        fn as_ref(&self) -> &T {
+            &self.0
+        }
+    }
+    for value in [0.0f32, -0.0, 1.0, f32::NAN, f32::INFINITY] {
+        assert_eq!(
+            skip_if::is_zero_f32_extern(&Brand(value)),
+            skip_if::is_zero_f32(&value)
+        );
+    }
+    for value in [0.0f64, -0.0, 1.0, f64::NAN, f64::INFINITY] {
+        assert_eq!(
+            skip_if::is_zero_f64_extern(&Brand(value)),
+            skip_if::is_zero_f64(&value)
+        );
+    }
 }
