@@ -417,6 +417,56 @@ fn parse_config(params: &str) -> Result<PluginConfig, String> {
                     .exclude_packages
                     .push(buffa_codegen::normalize_exclude_package(value)?);
             }
+            "extern_field_path" => {
+                // value is "<proto_field_path>=<rust_path>"
+                if let Some((proto, rust)) = value.split_once('=') {
+                    let mut proto = proto.trim().to_string();
+                    // Normalize: accept both ".my.pkg.Msg.foo" and "my.pkg.Msg.foo".
+                    if !proto.starts_with('.') {
+                        proto.insert(0, '.');
+                    }
+                    codegen
+                        .extern_field_paths
+                        .push(buffa_codegen::ExternFieldPath::new(proto, rust.trim()));
+                } else {
+                    eprintln!(
+                        "protoc-gen-buffa: invalid extern_field_path format '{}', \
+                             expected 'extern_field_path=.proto.field=::rust::path'",
+                        value
+                    );
+                }
+            }
+            "extern_field_view_path" => {
+                // value is "<proto_field_path>=<rust_view_path>"
+                if let Some((proto, rust)) = value.split_once('=') {
+                    let mut proto = proto.trim().to_string();
+                    // Normalize: accept both ".my.pkg.Msg.foo" and "my.pkg.Msg.foo".
+                    if !proto.starts_with('.') {
+                        proto.insert(0, '.');
+                    }
+                    let owned = codegen
+                        .extern_field_paths
+                        .iter_mut()
+                        .find(|entry| entry.fqn_prefix == proto);
+                    match owned {
+                        Some(entry) => entry.view_path = Some(rust.trim().to_string()),
+                        None => {
+                            return Err(format!(
+                                "extern_field_view_path={proto} has no paired \
+                                     extern_field_path entry; declare the owned path \
+                                     first"
+                            ));
+                        }
+                    }
+                } else {
+                    eprintln!(
+                        "protoc-gen-buffa: invalid extern_field_view_path format \
+                             '{}', expected \
+                             'extern_field_view_path=.proto.field=::rust::path'",
+                        value
+                    );
+                }
+            }
             "extern_path" => {
                 // value is "<proto_path>=<rust_path>"
                 if let Some((proto, rust)) = value.split_once('=') {
@@ -1268,6 +1318,58 @@ mod tests {
     fn allow_message_set_default_is_false() {
         let config = parse_config("").unwrap();
         assert!(!config.codegen.allow_message_set);
+    }
+
+    #[test]
+    fn extern_field_path_single_entry() {
+        let config = parse_config("extern_field_path=.my.pkg.Msg.foo=crate::wrap::Foo").unwrap();
+        assert_eq!(config.codegen.extern_field_paths.len(), 1);
+        let entry = &config.codegen.extern_field_paths[0];
+        assert_eq!(entry.fqn_prefix, ".my.pkg.Msg.foo");
+        assert_eq!(entry.owned_path, "crate::wrap::Foo");
+        assert!(entry.view_path.is_none());
+    }
+
+    #[test]
+    fn extern_field_path_normalizes_leading_dot() {
+        let config = parse_config("extern_field_path=my.pkg.Msg.foo=crate::wrap::Foo").unwrap();
+        assert_eq!(
+            config.codegen.extern_field_paths[0].fqn_prefix,
+            ".my.pkg.Msg.foo"
+        );
+    }
+
+    #[test]
+    fn extern_field_path_invalid_format_is_ignored() {
+        let config = parse_config("extern_field_path=no_equals").unwrap();
+        assert!(config.codegen.extern_field_paths.is_empty());
+    }
+
+    #[test]
+    fn extern_field_view_path_attaches_to_owned_entry() {
+        let config = parse_config(
+            "extern_field_path=.my.pkg.Msg.foo=crate::wrap::Foo,\
+             extern_field_view_path=.my.pkg.Msg.foo=crate::wrap::FooRef",
+        )
+        .unwrap();
+        assert_eq!(config.codegen.extern_field_paths.len(), 1);
+        let entry = &config.codegen.extern_field_paths[0];
+        assert_eq!(entry.view_path.as_deref(), Some("crate::wrap::FooRef"));
+    }
+
+    #[test]
+    fn extern_field_view_path_without_owned_is_error() {
+        let err = parse_config("extern_field_view_path=.my.pkg.Msg.foo=crate::wrap::FooRef")
+            .err()
+            .expect("should be an error");
+        assert!(
+            err.contains("extern_field_view_path"),
+            "error message should mention the offending key: {err}"
+        );
+        assert!(
+            err.contains(".my.pkg.Msg.foo"),
+            "error message should mention the field FQN: {err}"
+        );
     }
 
     #[test]

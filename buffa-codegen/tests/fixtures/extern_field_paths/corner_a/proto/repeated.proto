@@ -1,0 +1,17 @@
+syntax = "proto3";
+package repeated;
+
+message Items {
+    repeated uint32 packed_indices = 1;
+    repeated uint32 unpacked_indices = 2 [packed = false];
+    repeated fixed32 fixed_indices = 3;
+    repeated string paths = 4;
+}
+
+// Same schema without extern_field_paths, to check wire compatibility.
+message PlainItems {
+    repeated uint32 packed_indices = 1;
+    repeated uint32 unpacked_indices = 2 [packed = false];
+    repeated fixed32 fixed_indices = 3;
+    repeated string paths = 4;
+}

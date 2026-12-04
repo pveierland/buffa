@@ -1,0 +1,7 @@
+syntax = "proto3";
+package shapes;
+
+message Shapes {
+  optional string optional_path = 1;
+  repeated string paths = 2;
+}

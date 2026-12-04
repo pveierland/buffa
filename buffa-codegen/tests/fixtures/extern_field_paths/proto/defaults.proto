@@ -1,0 +1,6 @@
+syntax = "proto2";
+package defaults;
+message Required {
+  required string path = 1 [default = "initial"];
+  required uint32 idx = 2 [default = 42];
+}

@@ -1,0 +1,20 @@
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    buffa_build::Config::new()
+        .files(&["../proto/example.proto", "proto/repeated.proto"])
+        .includes(&["../proto", "proto"])
+        .generate_views(false)
+        .generate_json(true)
+        .extern_field_path(".example.Msg.path", "::extern_brand::Foo")
+        .extern_field_path(".example.Msg.idx", "::extern_brand::Idx")
+        .extern_field_path(".example.Msg.opt_path", "::extern_brand::Foo")
+        .extern_field_path(".example.Msg.opt_idx", "::extern_brand::Idx")
+        .extern_field_path(".repeated_json.Values.ids", "crate::SerdeNumber")
+        .extern_field_path(".repeated_json.Values.signed32", "crate::Numeric<i32>")
+        .extern_field_path(".repeated_json.Values.signed64", "crate::Numeric<i64>")
+        .extern_field_path(".repeated_json.Values.unsigned64", "crate::Numeric<u64>")
+        .extern_field_path(".repeated_json.Values.floats", "crate::Numeric<f32>")
+        .extern_field_path(".repeated_json.Values.doubles", "crate::Numeric<f64>")
+        .extern_field_path(".repeated_json.WithOneof.ids", "crate::SerdeNumber")
+        .compile()?;
+    Ok(())
+}

@@ -1,0 +1,3 @@
+kind: Added
+body: "Fork: retain extern_field_paths for branded string and numeric fields, including owned and borrowed string views, oneof variants, and binary, JSON, and text codecs."
+time: 2026-12-04T00:00:00Z

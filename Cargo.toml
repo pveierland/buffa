@@ -12,6 +12,12 @@ members = [
     "buffa-yaml",
     "protoc-gen-buffa",
     "protoc-gen-buffa-packaging",
+    "buffa-codegen/tests/fixtures/extern_field_paths/brand",
+    "buffa-codegen/tests/fixtures/extern_field_paths/corner_a",
+    "buffa-codegen/tests/fixtures/extern_field_paths/corner_b",
+    "buffa-codegen/tests/fixtures/extern_field_paths/corner_c",
+    "buffa-codegen/tests/fixtures/extern_field_paths/corner_d",
+    "buffa-codegen/tests/fixtures/extern_field_paths/corner_oneof",
     # Example/reference crate, not published; kept as a workspace member so
     # buffa-test can depend on it and it inherits the workspace version.
     "examples/buffa-smolstr",

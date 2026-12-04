@@ -1,0 +1,19 @@
+syntax = "proto3";
+package repeated_json;
+
+message Values {
+    repeated uint32 ids = 1;
+    repeated int32 signed32 = 2;
+    repeated int64 signed64 = 3;
+    repeated uint64 unsigned64 = 4;
+    repeated float floats = 5;
+    repeated double doubles = 6;
+}
+
+// A oneof triggers the generated custom Deserialize visitor for this message.
+message WithOneof {
+    repeated uint32 ids = 1;
+    oneof choice {
+        string label = 2;
+    }
+}
